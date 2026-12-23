@@ -2,7 +2,7 @@
 name = "openneuro-py"
 description = "A Python client for OpenNeuro."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 authors = [
@@ -20,7 +20,7 @@ dependencies = [
   "pydantic>=2",
   "rich>=13.8",
   "typer>=0.24.0",
-  "wcmatch>=10.1",
+  "wcmatch>=13",
 ]
 dynamic = ["version"]
 
