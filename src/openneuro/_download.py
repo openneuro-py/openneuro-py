@@ -867,6 +867,9 @@ async def _read_restart_prefix(
             return pending
     if not pending:
         raise _RetryableError(f"Empty response when restarting {remote_path}")
+    # Like for fresh downloads, the JSON error check is tied to size
+    # verification: a real file such as {"error": 0.1} looks the same, so with
+    # verify_size=False the body is accepted (verify_hash can still catch it).
     if expected_size is not None:
         _check_json_error(pending, remote_path)
         if len(pending) != expected_size:
