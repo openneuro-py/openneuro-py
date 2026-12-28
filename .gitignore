@@ -2,6 +2,7 @@
 __pycache__
 dist/
 build/
+.build/
 .vscode/
 .DS_Store
 /*.egg-info
