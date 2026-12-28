@@ -27,7 +27,7 @@ import shlex
 import string
 import threading
 import time
-from collections.abc import Coroutine, Iterable
+from collections.abc import AsyncIterator, Coroutine, Iterable
 from difflib import get_close_matches
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, TypeVar
@@ -70,8 +70,11 @@ class _RetryableError(Exception):
     """Raised inside _attempt_download to signal the caller should retry."""
 
 
-class _InvalidRangeError(_RetryableError):
-    """Retry without a Range header, keeping the partial file until then."""
+@dataclasses.dataclass
+class _ResumeState:
+    """A rejected prefix needs a full GET until replacement data arrives."""
+
+    require_full_get: bool = False
 
 
 def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
@@ -512,7 +515,7 @@ async def _download_file(
     debug_hint: str | None = None,
 ) -> None:
     """Download an individual file, retrying on transient errors."""
-    allow_resume = True
+    resume = _ResumeState()
     try:
         for attempt in range(max_retries + 1):
             try:
@@ -530,7 +533,7 @@ async def _download_file(
                     progress=progress,
                     overall_task=overall_task,
                     is_retry=attempt > 0,
-                    allow_resume=allow_resume,
+                    resume=resume,
                     stats=stats,
                     checksum=checksum,
                     checksum_algorithm=checksum_algorithm,
@@ -538,8 +541,6 @@ async def _download_file(
                 )
                 return
             except _RetryableError as err:
-                if isinstance(err, _InvalidRangeError):
-                    allow_resume = False
                 if isinstance(err.__cause__, niquests.Timeout):
                     reason = "Request timed out"
                 elif isinstance(err.__cause__, niquests.ConnectionError):
@@ -593,7 +594,7 @@ async def _attempt_download(
     progress: Progress,
     overall_task: TaskID,
     is_retry: bool,
-    allow_resume: bool,
+    resume: _ResumeState,
     stats: _DownloadStats,
     checksum: str | None = None,
     checksum_algorithm: ChecksumAlgorithm | None = None,
@@ -725,7 +726,7 @@ async def _attempt_download(
             return
     elif partial:
         desc = f"Resuming {outfile.name}"
-        if allow_resume:
+        if not resume.require_full_get:
             request_headers["Range"] = f"bytes={local_file_size}-"
     elif (
         outfile.exists()
@@ -761,7 +762,8 @@ async def _attempt_download(
             # async context manager (3.19).
             try:
                 if response.status_code == 416 and "Range" in request_headers:
-                    raise _InvalidRangeError(f"HTTP 416 when resuming {remote_path}")
+                    resume.require_full_get = True
+                    raise _RetryableError(f"HTTP 416 when resuming {remote_path}")
                 if response.status_code in allowed_retry_codes:
                     raise _RetryableError(f"HTTP {response.status_code}")
                 if not response.ok:
@@ -775,11 +777,9 @@ async def _attempt_download(
                     assert remote_file_size is not None
                     if response.status_code == 200:
                         desc = f"Restarting {outfile.name}"
-                        progress.update(overall_task, advance=-local_file_size)
-                        local_file_size = 0
                     elif (
                         response.status_code == 206
-                        and allow_resume
+                        and "Range" in request_headers
                         and _valid_content_range(
                             response.headers.get("Content-Range"),
                             offset=local_file_size,
@@ -788,7 +788,8 @@ async def _attempt_download(
                     ):
                         mode = "ab"
                     else:
-                        raise _InvalidRangeError(
+                        resume.require_full_get = True
+                        raise _RetryableError(
                             f"Invalid Content-Range when resuming {remote_path}: "
                             f"{response.headers.get('Content-Range')!r} "
                             f"(HTTP {response.status_code})"
@@ -799,6 +800,7 @@ async def _attempt_download(
                     outfile=outfile,
                     remote_path=remote_path,
                     mode=mode,
+                    resume=resume,
                     desc=desc,
                     local_file_size=local_file_size,
                     remote_file_size=remote_file_size,
@@ -819,12 +821,56 @@ async def _attempt_download(
     stats.n_bytes += num_bytes
 
 
+_JSON_ERROR_LIMIT = 200
+
+
+def _check_json_error(data: bytes, remote_path: str) -> None:
+    """Reject OpenNeuro's small JSON error responses before saving any bytes."""
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if isinstance(payload, dict) and list(payload) == ["error"]:
+        raise _RetryableError(
+            f"Error downloading {remote_path}: got JSON error response: {payload}"
+        )
+
+
+async def _checked_chunks(
+    chunks: AsyncIterator[bytes], *, remote_path: str, prefix: bytes = b""
+) -> AsyncIterator[bytes]:
+    """Hold back small files long enough to recognize a split JSON error."""
+    pending = b""
+    try:
+        async for chunk in chunks:
+            if len(prefix) + len(pending) + len(chunk) >= _JSON_ERROR_LIMIT:
+                break
+            pending += chunk
+        else:
+            _check_json_error(prefix + pending, remote_path)
+            if pending:
+                yield pending
+            return
+    except allowed_retry_exceptions:
+        if pending:
+            _check_json_error(prefix + pending, remote_path)
+            yield pending
+        raise
+
+    if pending:
+        yield pending
+    yield chunk
+    async for chunk in chunks:
+        yield chunk
+
+
 async def _retrieve_and_write_to_disk(
     *,
     response: niquests.AsyncResponse,
     outfile: Path,
     remote_path: str,
     mode: Literal["ab", "wb"],
+    resume: _ResumeState,
     desc: str,
     local_file_size: int,
     remote_file_size: int | None,
@@ -841,7 +887,7 @@ async def _retrieve_and_write_to_disk(
     # If we're resuming a download, ensure the already-downloaded
     # parts of the file are fed into the hash function before
     # we continue.
-    if verify_hash and local_file_size > 0:
+    if verify_hash and mode == "ab":
         async with aiofiles.open(outfile, "rb") as f:
             while True:
                 data = await f.read(65536)
@@ -849,7 +895,20 @@ async def _retrieve_and_write_to_disk(
                     break
                 hash.update(data)
 
+    restarting = mode == "wb" and local_file_size > 0
+    chunks = aiter(await response.iter_content())
+    if restarting or (verify_size and local_file_size < _JSON_ERROR_LIMIT):
+        prefix = outfile.read_bytes() if mode == "ab" else b""
+        chunks = _checked_chunks(chunks, remote_path=remote_path, prefix=prefix)
+
+    chunk = await anext(chunks, None)
+    if restarting and chunk is None:
+        raise _RetryableError(f"Empty response when restarting {remote_path}")
+
     async with aiofiles.open(outfile, mode=mode) as f:
+        if restarting:
+            progress.update(overall_task, advance=-local_file_size)
+            local_file_size = 0
         # A transient per-file task that is removed once the file is done, so
         # completed downloads leave no leftover bars behind (gh-323).
         file_task = progress.add_task(
@@ -863,13 +922,17 @@ async def _retrieve_and_write_to_disk(
             # socket (as httpx's aiter_bytes did), which niquests recommends
             # for performance. Compression is disabled (Accept-Encoding: ""),
             # so each chunk's length is the number of raw bytes downloaded.
-            async for chunk in await response.iter_content():
+            while chunk is not None:
                 await f.write(chunk)
+                if restarting:
+                    resume.require_full_get = False
+                    restarting = False
                 progress.update(file_task, advance=len(chunk))
                 progress.update(overall_task, advance=len(chunk))
                 downloaded += len(chunk)
                 if verify_hash:
                     hash.update(chunk)
+                chunk = await anext(chunks, None)
         finally:
             progress.remove_task(file_task)
 
@@ -890,27 +953,6 @@ async def _retrieve_and_write_to_disk(
                     f"Size mismatch for {remote_path}: expected "
                     f"{remote_file_size} bytes, but downloaded "
                     f"{local_file_size} bytes"
-                )
-    # Secondary check: try loading as JSON for "error" entry
-    # We can get for invalid files sometimes the contents:
-    # {"error": "an unknown error occurred accessing this file"}
-    # This is a 58-byte file, but let's be tolerant and try loading
-    # anything less than 200 as JSON and detect a dict with a single
-    # "error" entry.
-    if verify_size and local_file_size < 200:
-        try:
-            data = json.loads(outfile.read_text("utf-8"))
-        except Exception:
-            pass
-        else:
-            if isinstance(data, dict) and list(data) == ["error"]:
-                # These bytes are an error blob, never partial data, so drop
-                # them: left in place, a retry can mistake the blob for a
-                # complete file (its size may match) and skip the re-download.
-                progress.update(overall_task, advance=-local_file_size)
-                outfile.unlink()
-                raise _RetryableError(
-                    f"Error downloading {remote_path}: got JSON error response: {data}"
                 )
 
     return downloaded
