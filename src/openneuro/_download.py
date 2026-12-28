@@ -825,7 +825,7 @@ _JSON_ERROR_LIMIT = 200
 
 
 def _check_json_error(data: bytes, remote_path: str) -> None:
-    """Reject OpenNeuro's small JSON error responses before saving any bytes."""
+    """Reject OpenNeuro's small JSON error responses."""
     try:
         payload = json.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
@@ -836,32 +836,25 @@ def _check_json_error(data: bytes, remote_path: str) -> None:
         )
 
 
-async def _checked_chunks(
-    chunks: AsyncIterator[bytes], *, remote_path: str, prefix: bytes = b""
-) -> AsyncIterator[bytes]:
-    """Hold back small files long enough to recognize a split JSON error."""
+async def _read_restart_prefix(
+    chunks: AsyncIterator[bytes], *, remote_path: str, expected_size: int | None
+) -> bytes:
+    """Keep the old file until a restart outgrows a JSON error or is complete."""
     pending = b""
-    try:
-        async for chunk in chunks:
-            if len(prefix) + len(pending) + len(chunk) >= _JSON_ERROR_LIMIT:
-                break
-            pending += chunk
-        else:
-            _check_json_error(prefix + pending, remote_path)
-            if pending:
-                yield pending
-            return
-    except allowed_retry_exceptions:
-        if pending:
-            _check_json_error(prefix + pending, remote_path)
-            yield pending
-        raise
-
-    if pending:
-        yield pending
-    yield chunk
     async for chunk in chunks:
-        yield chunk
+        pending += chunk
+        if len(pending) >= _JSON_ERROR_LIMIT:
+            return pending
+    if not pending:
+        raise _RetryableError(f"Empty response when restarting {remote_path}")
+    if expected_size is not None:
+        _check_json_error(pending, remote_path)
+        if len(pending) != expected_size:
+            raise _RetryableError(
+                f"Size mismatch for {remote_path}: expected {expected_size} bytes, "
+                f"but downloaded {len(pending)} bytes"
+            )
+    return pending
 
 
 async def _retrieve_and_write_to_disk(
@@ -897,18 +890,22 @@ async def _retrieve_and_write_to_disk(
 
     restarting = mode == "wb" and local_file_size > 0
     chunks = aiter(await response.iter_content())
-    if restarting or (verify_size and local_file_size < _JSON_ERROR_LIMIT):
-        prefix = outfile.read_bytes() if mode == "ab" else b""
-        chunks = _checked_chunks(chunks, remote_path=remote_path, prefix=prefix)
-
-    chunk = await anext(chunks, None)
-    if restarting and chunk is None:
-        raise _RetryableError(f"Empty response when restarting {remote_path}")
+    prefix = b""
+    if restarting:
+        prefix = await _read_restart_prefix(
+            chunks,
+            remote_path=remote_path,
+            expected_size=remote_file_size if verify_size else None,
+        )
 
     async with aiofiles.open(outfile, mode=mode) as f:
         if restarting:
-            progress.update(overall_task, advance=-local_file_size)
-            local_file_size = 0
+            await f.write(prefix)
+            resume.require_full_get = False
+            progress.update(overall_task, advance=len(prefix) - local_file_size)
+            local_file_size = len(prefix)
+            if verify_hash:
+                hash.update(prefix)
         # A transient per-file task that is removed once the file is done, so
         # completed downloads leave no leftover bars behind (gh-323).
         file_task = progress.add_task(
@@ -917,22 +914,18 @@ async def _retrieve_and_write_to_disk(
             completed=local_file_size,
         )
         try:
-            downloaded = 0
+            downloaded = len(prefix)
             # The default chunk_size=-1 yields data as it arrives off the
             # socket (as httpx's aiter_bytes did), which niquests recommends
             # for performance. Compression is disabled (Accept-Encoding: ""),
             # so each chunk's length is the number of raw bytes downloaded.
-            while chunk is not None:
+            async for chunk in chunks:
                 await f.write(chunk)
-                if restarting:
-                    resume.require_full_get = False
-                    restarting = False
                 progress.update(file_task, advance=len(chunk))
                 progress.update(overall_task, advance=len(chunk))
                 downloaded += len(chunk)
                 if verify_hash:
                     hash.update(chunk)
-                chunk = await anext(chunks, None)
         finally:
             progress.remove_task(file_task)
 
@@ -954,6 +947,16 @@ async def _retrieve_and_write_to_disk(
                     f"{remote_file_size} bytes, but downloaded "
                     f"{local_file_size} bytes"
                 )
+
+    if not restarting and verify_size and local_file_size < _JSON_ERROR_LIMIT:
+        try:
+            _check_json_error(outfile.read_bytes(), remote_path)
+        except OSError:
+            pass
+        except _RetryableError:
+            progress.update(overall_task, advance=-local_file_size)
+            outfile.unlink()
+            raise
 
     return downloaded
 
