@@ -1392,7 +1392,7 @@ def _mock_response(*chunks: bytes | Exception) -> AsyncMock:
 def test_resume_range_response(
     tmp_path, status, content_range, expected_ranges, verify
 ):
-    """Append only a matching range, even with both verification checks off."""
+    """Append only a matching range; otherwise fall back without a retry."""
     target = tmp_path / "test.txt"
     target.write_bytes(b"he")
     body = b"hello"
@@ -1428,7 +1428,7 @@ def test_resume_range_response(
             [file],
             verify_hash=verify,
             verify_size=verify,
-            max_retries=len(expected_ranges) - 1,
+            max_retries=0,
         )
 
     assert not failures
@@ -1461,8 +1461,8 @@ def test_resume_after_head_timeout(tmp_path: Path, prefix: bytes):
     assert progress.tasks[0].completed == 5
 
 
-def test_resume_invalid_range_no_retries(tmp_path: Path):
-    """Keep the partial file intact if there is no retry left for a full GET."""
+def test_resume_full_get_fallback_fails(tmp_path: Path):
+    """Keep the partial file intact if the full GET fallback is unusable too."""
     target = tmp_path / "test.txt"
     target.write_bytes(b"he")
     client = _make_dataset_client(bodies={target.name: b"bad"})
@@ -1478,7 +1478,9 @@ def test_resume_invalid_range_no_retries(tmp_path: Path):
     assert len(failures) == 1
     assert "Content-Range" in failures[0][1].reason
     assert target.read_bytes() == b"he"
-    response.close.assert_awaited_once()
+    ranges = [c.kwargs["headers"].get("Range") for c in client.get.await_args_list]
+    assert ranges == ["bytes=2-", None]
+    assert response.close.await_count == 2
 
 
 @pytest.mark.parametrize(

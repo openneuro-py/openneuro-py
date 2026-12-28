@@ -92,6 +92,20 @@ def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
     )
 
 
+def _range_rejected(
+    response: niquests.AsyncResponse, *, offset: int, size: int
+) -> bool:
+    """Whether the server refused or mangled a request for the remaining bytes.
+
+    A 200 is not a rejection: the full body simply replaces the partial file.
+    """
+    if response.status_code == 416:
+        return True
+    return response.status_code == 206 and not _valid_content_range(
+        response.headers.get("Content-Range"), offset=offset, size=size
+    )
+
+
 class _DownloadError(Exception):
     """Terminal per-file download failure.
 
@@ -756,14 +770,27 @@ async def _attempt_download(
             response = await client.get(
                 url, headers=request_headers, timeout=timeout, stream=True
             )
+            if "Range" in request_headers:
+                assert remote_file_size is not None
+                if _range_rejected(
+                    response, offset=local_file_size, size=remote_file_size
+                ):
+                    # The server will not serve this range, and asking again
+                    # will not change that, so fall back to a full GET right
+                    # away rather than spending a retry on it.
+                    resume.require_full_get = True
+                    await response.close()
+                    # Copy: the rejected request may still reference the dict.
+                    request_headers = request_headers.copy()
+                    del request_headers["Range"]
+                    response = await client.get(
+                        url, headers=request_headers, timeout=timeout, stream=True
+                    )
             # Explicitly close (rather than "async with response") so the
             # connection is released back to the pool on every exit path, while
             # staying compatible with niquests before AsyncResponse became an
             # async context manager (3.19).
             try:
-                if response.status_code == 416 and "Range" in request_headers:
-                    resume.require_full_get = True
-                    raise _RetryableError(f"HTTP 416 when resuming {remote_path}")
                 if response.status_code in allowed_retry_codes:
                     raise _RetryableError(f"HTTP {response.status_code}")
                 if not response.ok:
@@ -774,20 +801,13 @@ async def _attempt_download(
                     )
 
                 if partial:
-                    assert remote_file_size is not None
                     if response.status_code == 200:
                         desc = f"Restarting {outfile.name}"
-                    elif (
-                        response.status_code == 206
-                        and "Range" in request_headers
-                        and _valid_content_range(
-                            response.headers.get("Content-Range"),
-                            offset=local_file_size,
-                            size=remote_file_size,
-                        )
-                    ):
+                    elif response.status_code == 206 and "Range" in request_headers:
+                        # The Content-Range was validated right after the GET.
                         mode = "ab"
                     else:
+                        # E.g. a 206 to the fallback GET, which had no Range.
                         resume.require_full_get = True
                         raise _RetryableError(
                             f"Invalid Content-Range when resuming {remote_path}: "
