@@ -70,6 +70,25 @@ class _RetryableError(Exception):
     """Raised inside _attempt_download to signal the caller should retry."""
 
 
+class _InvalidRangeError(_RetryableError):
+    """Retry without a Range header, keeping the partial file until then."""
+
+
+def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
+    """Whether a single range covers exactly the remaining bytes of the file."""
+    match = re.fullmatch(
+        r"bytes ([0-9]+)-([0-9]+)/([0-9]+|\*)", (value or "").strip(), re.I
+    )
+    if match is None:
+        return False
+    start, end, total = match.groups()
+    return (
+        int(start) == offset
+        and int(end) == size - 1
+        and (total == "*" or int(total) == size)
+    )
+
+
 class _DownloadError(Exception):
     """Terminal per-file download failure.
 
@@ -493,6 +512,7 @@ async def _download_file(
     debug_hint: str | None = None,
 ) -> None:
     """Download an individual file, retrying on transient errors."""
+    allow_resume = True
     try:
         for attempt in range(max_retries + 1):
             try:
@@ -510,6 +530,7 @@ async def _download_file(
                     progress=progress,
                     overall_task=overall_task,
                     is_retry=attempt > 0,
+                    allow_resume=allow_resume,
                     stats=stats,
                     checksum=checksum,
                     checksum_algorithm=checksum_algorithm,
@@ -517,6 +538,8 @@ async def _download_file(
                 )
                 return
             except _RetryableError as err:
+                if isinstance(err, _InvalidRangeError):
+                    allow_resume = False
                 if isinstance(err.__cause__, niquests.Timeout):
                     reason = "Request timed out"
                 elif isinstance(err.__cause__, niquests.ConnectionError):
@@ -570,6 +593,7 @@ async def _attempt_download(
     progress: Progress,
     overall_task: TaskID,
     is_retry: bool,
+    allow_resume: bool,
     stats: _DownloadStats,
     checksum: str | None = None,
     checksum_algorithm: ChecksumAlgorithm | None = None,
@@ -581,6 +605,9 @@ async def _attempt_download(
         local_file_size = outfile.stat().st_size
     else:
         local_file_size = 0
+    partial = remote_file_size is not None and 0 < local_file_size < remote_file_size
+    if partial and not is_retry:
+        progress.update(overall_task, advance=local_file_size)
     # For debugging purposes, if there is a problem with a specific file, lines like
     # this can help (used for https://github.com/OpenNeuroOrg/openneuro/issues/3665):
     #
@@ -696,17 +723,10 @@ async def _attempt_download(
             if not is_retry:
                 progress.update(overall_task, advance=remote_file_size or 0)
             return
-    elif (
-        outfile.exists()
-        and remote_file_size is not None
-        and local_file_size < remote_file_size
-    ):
-        # Download incomplete, resume.
+    elif partial:
         desc = f"Resuming {outfile.name}"
-        request_headers["Range"] = f"bytes={local_file_size}-"
-        mode = "ab"
-        if not is_retry:
-            progress.update(overall_task, advance=local_file_size)
+        if allow_resume:
+            request_headers["Range"] = f"bytes={local_file_size}-"
     elif (
         outfile.exists()
         and remote_file_size is not None
@@ -718,7 +738,7 @@ async def _attempt_download(
             progress.update(overall_task, advance=-local_file_size)
         outfile.unlink()
         local_file_size = 0
-    elif outfile.exists():
+    elif outfile.exists() and remote_file_size is None:
         # Remote size unknown – re-download to be safe.
         desc = f"Re-downloading {outfile.name}: remote file size unknown."
         if is_retry:
@@ -740,16 +760,39 @@ async def _attempt_download(
             # staying compatible with niquests before AsyncResponse became an
             # async context manager (3.19).
             try:
-                if response.ok:
-                    pass  # All good!
-                elif response.status_code in allowed_retry_codes:
+                if response.status_code == 416 and "Range" in request_headers:
+                    raise _InvalidRangeError(f"HTTP 416 when resuming {remote_path}")
+                if response.status_code in allowed_retry_codes:
                     raise _RetryableError(f"HTTP {response.status_code}")
-                else:
+                if not response.ok:
                     raise _DownloadError(
                         reason=f"HTTP {response.status_code} when trying to download",
                         hint=hint,
                         url=url,
                     )
+
+                if partial:
+                    assert remote_file_size is not None
+                    if response.status_code == 200:
+                        desc = f"Restarting {outfile.name}"
+                        progress.update(overall_task, advance=-local_file_size)
+                        local_file_size = 0
+                    elif (
+                        response.status_code == 206
+                        and allow_resume
+                        and _valid_content_range(
+                            response.headers.get("Content-Range"),
+                            offset=local_file_size,
+                            size=remote_file_size,
+                        )
+                    ):
+                        mode = "ab"
+                    else:
+                        raise _InvalidRangeError(
+                            f"Invalid Content-Range when resuming {remote_path}: "
+                            f"{response.headers.get('Content-Range')!r} "
+                            f"(HTTP {response.status_code})"
+                        )
 
                 num_bytes = await _retrieve_and_write_to_disk(
                     response=response,

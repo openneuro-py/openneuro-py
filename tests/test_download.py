@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import hashlib
 import io
 import json
 import sys
@@ -1369,6 +1370,114 @@ def _mock_response(content: bytes) -> AsyncMock:
     return response
 
 
+@pytest.mark.parametrize(
+    ("status", "content_range", "expected_ranges"),
+    [
+        (206, "bytes 2-4/5", ["bytes=2-"]),
+        (206, "bytes 2-4/*", ["bytes=2-"]),
+        (200, None, ["bytes=2-"]),
+        (206, None, ["bytes=2-", None]),
+        (206, "invalid", ["bytes=2-", None]),
+        (206, "bytes 1-4/5", ["bytes=2-", None]),
+        (206, "bytes 3-4/5", ["bytes=2-", None]),
+        (206, "bytes 2-3/5", ["bytes=2-", None]),
+        (206, "bytes 2-4/6", ["bytes=2-", None]),
+        (416, "bytes */5", ["bytes=2-", None]),
+    ],
+)
+@pytest.mark.parametrize("verify", [True, False])
+def test_resume_range_response(
+    tmp_path, status, content_range, expected_ranges, verify
+):
+    """Append only a matching range, even with both verification checks off."""
+    target = tmp_path / "test.txt"
+    target.write_bytes(b"he")
+    body = b"hello"
+    client = _make_dataset_client(
+        bodies={target.name: body}, etag=hashlib.md5(body).hexdigest()
+    )
+    file = DatasetFile(
+        filename=target.name,
+        urls=["https://example.org/test.txt"],
+        size=len(body),
+        id="test",
+    )
+    ranges = []
+    first = _mock_response(body if status == 200 else body[2:])
+    first.status_code = status
+    first.ok = status < 400
+    first.headers = {"Content-Range": content_range} if content_range else {}
+    full_get = client.get
+
+    async def get(url, *, headers, **kwargs):
+        ranges.append(headers.get("Range"))
+        if len(ranges) == 1:
+            return first
+        assert target.read_bytes() == b"he"
+        return await full_get(url, headers=headers, **kwargs)
+
+    client.get = get
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(
+            tmp_path,
+            client,
+            [file],
+            verify_hash=verify,
+            verify_size=verify,
+            max_retries=len(expected_ranges) - 1,
+        )
+
+    assert not failures
+    assert ranges == expected_ranges
+    first.close.assert_awaited_once()
+    assert target.read_bytes() == body
+    assert stats.n_bytes == (3 if status == 206 and len(ranges) == 1 else 5)
+    assert progress.tasks[0].completed == len(body)
+
+
+@pytest.mark.parametrize("prefix", [b"", b"he"])
+def test_resume_after_head_timeout(tmp_path: Path, prefix: bytes):
+    """Count a partial file only once, even if HEAD fails before the first GET."""
+    target = tmp_path / "test.txt"
+    target.write_bytes(prefix)
+    client = _make_fake_client(file_content=b"hello", fail_head_n_times=1)
+    client.get = AsyncMock(wraps=client.get)
+    file = DatasetFile(
+        filename=target.name, urls=["https://example.org/test.txt"], size=5, id="test"
+    )
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, _ = _run_download_files(tmp_path, client, [file])
+
+    assert not failures
+    client.get.assert_awaited_once()
+    headers = client.get.await_args.kwargs["headers"]
+    assert headers.get("Range") == ("bytes=2-" if prefix else None)
+    assert target.read_bytes() == b"hello"
+    assert progress.tasks[0].completed == 5
+
+
+def test_resume_invalid_range_no_retries(tmp_path: Path):
+    """Keep the partial file intact if there is no retry left for a full GET."""
+    target = tmp_path / "test.txt"
+    target.write_bytes(b"he")
+    client = _make_dataset_client(bodies={target.name: b"bad"})
+    response = _mock_response(b"bad")
+    response.status_code = 206
+    response.ok = True
+    response.headers = {"Content-Range": "bytes 0-2/5"}
+    client.get = AsyncMock(return_value=response)
+    file = DatasetFile(
+        filename=target.name, urls=["https://example.org/test.txt"], size=5, id="test"
+    )
+    failures, _ = _run_download_files(tmp_path, client, [file], max_retries=0)
+    assert len(failures) == 1
+    assert "Content-Range" in failures[0][1].reason
+    assert target.read_bytes() == b"he"
+    response.close.assert_awaited_once()
+
+
 def test_retrieve_and_write_to_disk_none_size(tmp_path: Path):
     """verify_size=True with remote_file_size=None must not crash."""
     outfile = tmp_path / "test.txt"
@@ -1467,6 +1576,48 @@ async def _serve_counting_http(
     finally:
         conn_stats["open"] -= 1
         writer.close()
+
+
+def test_resume_ignored_range_http(tmp_path: Path):
+    """A server like NEMAR serving the full body needs no second GET."""
+    body = b"hello"
+    target = tmp_path / "test.txt"
+    target.write_bytes(body[:2])
+    stats = _download._DownloadStats()
+
+    async def run():
+        counts = {"open": 0, "peak": 0}
+        server = await asyncio.start_server(
+            lambda reader, writer: _serve_counting_http(reader, writer, counts, body),
+            "127.0.0.1",
+            0,
+        )
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            file = DatasetFile(
+                filename=target.name,
+                id="test",
+                size=len(body),
+                urls=[f"http://127.0.0.1:{port}/test.txt"],
+                checksum=hashlib.sha256(body).hexdigest(),
+                checksum_algorithm="sha256",
+            )
+            return await _download._download_files(
+                target_dir=tmp_path,
+                files=[file],
+                verify_hash=True,
+                verify_size=True,
+                max_retries=0,
+                retry_backoff=0.0,
+                max_concurrent_downloads=1,
+                query_str="test",
+                stats=stats,
+                dataset_id="ds000000",
+            )
+
+    assert not asyncio.run(run())
+    assert target.read_bytes() == body
+    assert stats.n_bytes == len(body)
 
 
 def test_connections_bounded_by_pool_not_file_count(tmp_path: Path):
