@@ -1,18 +1,14 @@
-# This workflow will install Python dependencies, run tests and lint with a variety of Python versions
-# For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
-
 name: Unit tests
 
 on:
-  # push:
-  #   branches: ['**']
   pull_request:
-    branches: ['**']
-  create:
+  push:
     branches: [main]
     tags: ['**']
-  # schedule:
-  #   - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -20,52 +16,45 @@ concurrency:
 
 jobs:
   test:
+    name: test (${{ matrix.python-version || 'default' }}, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-       # Adjust for min and max supported Python versions
-        python-version: ["3.14"]
-        os: [ubuntu-latest, windows-latest, macos-latest, macos-15-intel]
         include:
-          - python-version: "3.11"
-            os: ubuntu-latest
+          - os: ubuntu-latest
+            python-version: '3.11'
+          - os: ubuntu-latest
+          - os: windows-latest
+          - os: macos-latest
+          - os: macos-26-intel
     runs-on: ${{ matrix.os }}
     defaults:
       run:
-        shell: bash -e {0}
+        shell: bash
     steps:
-    - uses: actions/checkout@v7
-      with:
-        fetch-depth: 0
-    - name: Install uv and set the python version
-      uses: astral-sh/setup-uv@v7
-      with:
-        python-version: ${{ matrix.python-version }}
-    - name: Check if lockfile is up-to-date
-      run: uv lock --check
-    - name: Install the project
-      run: uv sync --locked
-    # Test building & distribution
-    - name: Test building the distributions
-      run: uv build
-    - name: Check if package can be installed and imported
-      run: uv run --isolated --with . --no-project -- python -c "import openneuro"
-    - name: Check if CLI works
-      run: uv run --isolated --with . --no-project -- openneuro-py --help
-    # This is where the actual integration tests start
-    - name: Test CLI commands
-      run: |
-        uv run openneuro-py --help
-        uv run openneuro-py --version
-        uv run openneuro-py download --help
-        uv run openneuro-py login --help
-    - name: Test entry point
-      run: |
-        uv run python -m openneuro --help
-    - name: Test a real download from the CLI
-      run: |
-        uv run openneuro-py download --dataset=ds000248 --include=participants.tsv --target-dir=ds000248-cli
-    - name: Test with pytest
-      env:
-        OPENNEURO_TEST_TOKEN: ${{ secrets.OPENNEURO_TEST_TOKEN }}
-      run: uv run pytest
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install project and test dependencies
+        run: uv sync --locked
+      - name: Build distributions and smoke-test the wheel
+        run: |
+          uv build
+          uv run --isolated --no-project --with dist/*.whl -- python -c "import openneuro"
+          uv run --isolated --no-project --with dist/*.whl -- openneuro-py --help
+      - name: Test CLI and module entry points
+        run: |
+          uv run --no-sync openneuro-py --version
+          uv run --no-sync openneuro-py download --help
+          uv run --no-sync openneuro-py login --help
+          uv run --no-sync python -m openneuro --help
+      - name: Test a real download from the CLI
+        run: uv run --no-sync openneuro-py download --dataset=ds000248 --include=participants.tsv --target-dir=ds000248-cli
+      - name: Test with pytest
+        env:
+          OPENNEURO_TEST_TOKEN: ${{ secrets.OPENNEURO_TEST_TOKEN }}
+        run: uv run --no-sync pytest
