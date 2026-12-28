@@ -72,7 +72,12 @@ class _RetryableError(Exception):
 
 @dataclasses.dataclass
 class _ResumeState:
-    """A rejected prefix needs a full GET until replacement data arrives."""
+    """State shared across a file's download attempts.
+
+    Once the server rejects a Range request, later attempts go straight to a
+    full GET instead of sending a Range that will be rejected again. This lasts
+    until a restart has written new bytes, which can then be resumed.
+    """
 
     require_full_get: bool = False
 
