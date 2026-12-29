@@ -33,7 +33,14 @@ from typing import Any
 import niquests
 
 from openneuro._console import _write_retry, cprint
-from openneuro._http import allowed_retry_codes, allowed_retry_exceptions
+from openneuro._http import (
+    RetryReason,
+    allowed_retry_codes,
+    allowed_retry_exceptions,
+    gave_up_message,
+    retry_reason_for_exception,
+    retry_reason_for_status,
+)
 from openneuro._http import user_agent_header as user_agent_header
 from openneuro._models import ChecksumAlgorithm, DatasetFile, Snapshot
 
@@ -98,8 +105,9 @@ def _get_json(
     connection behaves the same whichever source is in use.
     """
     response: niquests.Response | None = None
+    retry_reason: RetryReason | None = None
     for retry in reversed(range(max_retries + 1)):
-        request_timed_out = False
+        retry_reason = None
         try:
             with niquests.Session(
                 # Race IPv6/IPv4 connections (RFC 8305) so a broken stack (e.g.,
@@ -107,27 +115,35 @@ def _get_json(
                 happy_eyeballs=True,
             ) as client:
                 response = client.get(url, timeout=timeout, headers=user_agent_header)
-        except allowed_retry_exceptions:
-            request_timed_out = True
+        except allowed_retry_exceptions as exc:
+            retry_reason = retry_reason_for_exception(exc)
         else:
             if response.status_code in allowed_retry_codes:
-                request_timed_out = True
+                retry_reason = retry_reason_for_status(
+                    response.status_code, response.headers
+                )
 
-        if not request_timed_out:
+        if retry_reason is None:
             break
         if retry > 0:
+            delay = retry_reason.delay(retry_backoff)
             _write_retry(
                 what=what,
-                reason="Request timed out",
+                reason=retry_reason.reason,
                 retry=retry,
-                backoff=retry_backoff,
+                backoff=delay,
             )
-            time.sleep(retry_backoff)
+            time.sleep(delay)
             retry_backoff *= 2
     else:
-        raise RuntimeError(f"Timeout when {what}.")
+        assert retry_reason is not None
+        raise RuntimeError(
+            gave_up_message(
+                reason=retry_reason.reason, what=what, max_retries=max_retries
+            )
+        )
 
-    assert response is not None  # a non-timed-out iteration always sets it
+    assert response is not None  # a successful iteration always sets it
     if response.status_code == 404:
         raise _NotFound(url)
     if not response.ok:

@@ -305,10 +305,16 @@ def test_get_metadata_empty_manifest():
 # -- _get_json --
 
 
-def _mock_session(status_code: int, json_data: object = None, json_error=None):
+def _mock_session(
+    status_code: int,
+    json_data: object = None,
+    json_error=None,
+    headers: dict[str, str] | None = None,
+):
     response = MagicMock()
     response.status_code = status_code
     response.ok = 200 <= status_code < 400
+    response.headers = headers or {}
     if json_error is not None:
         response.json.side_effect = json_error
     else:
@@ -347,11 +353,13 @@ def test_get_json_raises_on_other_errors():
             )
 
 
-def test_get_json_retries_then_times_out():
-    """Retryable statuses are retried, and exhaustion reports a timeout."""
+def test_get_json_retries_then_gives_up():
+    """Retryable statuses are retried, and exhaustion reports the real cause."""
     client = _mock_session(503)
     with patch.object(_nemar.niquests, "Session", return_value=client):
-        with pytest.raises(RuntimeError, match="Timeout when testing"):
+        with pytest.raises(
+            RuntimeError, match=r"HTTP 503 when testing \(failed after 2 retries\)"
+        ):
             _nemar._get_json(
                 "https://data.nemar.org/on1/",
                 what="testing",
@@ -360,6 +368,24 @@ def test_get_json_retries_then_times_out():
                 retry_backoff=0.0,
             )
     assert client.get.call_count == 3  # the initial attempt plus two retries
+
+
+def test_get_json_rate_limited_honours_retry_after():
+    """A 429 waits for `Retry-After` and is reported as rate limiting."""
+    client = _mock_session(429, headers={"Retry-After": "4"})
+    with (
+        patch.object(_nemar.niquests, "Session", return_value=client),
+        patch.object(_nemar.time, "sleep") as sleep,
+    ):
+        with pytest.raises(RuntimeError, match=r"Rate limited \(HTTP 429\)"):
+            _nemar._get_json(
+                "https://data.nemar.org/on1/",
+                what="testing",
+                timeout=1.0,
+                max_retries=1,
+                retry_backoff=0.5,
+            )
+    sleep.assert_called_once_with(4.0)
 
 
 def test_get_json_raises_on_non_json():

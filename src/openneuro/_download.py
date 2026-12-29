@@ -31,6 +31,7 @@ from collections.abc import AsyncIterator, Coroutine, Iterable
 from difflib import get_close_matches
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 import aiofiles
 import niquests
@@ -53,7 +54,14 @@ from openneuro._config import Source, get_source, get_token, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
 from openneuro._console import unicode_ok as unicode_ok
-from openneuro._http import allowed_retry_codes, allowed_retry_exceptions
+from openneuro._http import (
+    RetryReason,
+    allowed_retry_codes,
+    allowed_retry_exceptions,
+    gave_up_message,
+    retry_reason_for_exception,
+    retry_reason_for_status,
+)
 from openneuro._http import user_agent_header as user_agent_header
 from openneuro._models import ChecksumAlgorithm, DatasetFile, Snapshot
 
@@ -67,7 +75,51 @@ _T = TypeVar("_T")
 
 
 class _RetryableError(Exception):
-    """Raised inside _attempt_download to signal the caller should retry."""
+    """Raised inside _attempt_download to signal the caller should retry.
+
+    `retry_reason` is set for retryable HTTP statuses, so the caller can honour
+    the server's `Retry-After` and pause other downloads from a throttling host.
+    """
+
+    def __init__(
+        self, message: str = "", *, retry_reason: RetryReason | None = None
+    ) -> None:
+        if not message and retry_reason is not None:
+            message = retry_reason.reason
+        super().__init__(message)
+        self.retry_reason = retry_reason
+
+
+def _retry_reason(err: _RetryableError) -> RetryReason:
+    if err.retry_reason is not None:
+        return err.retry_reason
+    if err.__cause__ is not None:
+        return retry_reason_for_exception(err.__cause__)
+    return RetryReason(reason=str(err) or "Error")
+
+
+class _HostCooldown:
+    """A per-host pause shared by all concurrent downloads.
+
+    When a host rate-limits us (or asks us to wait via `Retry-After`), every
+    download from that host holds off, rather than each one tripping the limit
+    again — and burning one of its retries — before backing off on its own.
+    """
+
+    def __init__(self) -> None:
+        self._until: dict[str, float] = {}
+
+    def extend(self, url: str, seconds: float) -> None:
+        host = urlsplit(url).netloc
+        until = time.monotonic() + seconds
+        if until > self._until.get(host, 0.0):
+            self._until[host] = until
+
+    async def wait(self, url: str) -> None:
+        host = urlsplit(url).netloc
+        # Loop, as another task may extend the pause while we sleep.
+        while (remaining := self._until.get(host, 0.0) - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
 
 
 @dataclasses.dataclass
@@ -313,7 +365,8 @@ def _auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
 
 def _safe_query(
     query: str, *, timeout: float | None = None
-) -> tuple[dict[str, Any] | None, bool]:
+) -> tuple[dict[str, Any] | None, RetryReason | None]:
+    """Run a GraphQL query, returning the JSON or why it is worth retrying."""
     cookies = _auth_cookies(announce=True)
 
     try:
@@ -331,18 +384,18 @@ def _safe_query(
                 headers=user_agent_header,
                 cookies=cookies,
             )
-    except allowed_retry_exceptions:
-        return None, True
+    except allowed_retry_exceptions as exc:
+        return None, retry_reason_for_exception(exc)
 
     if response.status_code in allowed_retry_codes:
-        return None, True
+        return None, retry_reason_for_status(response.status_code, response.headers)
 
     try:
         response_json = response.json()
     except json.JSONDecodeError:
         raise RuntimeError(f"GraphQL request failed (HTTP {response.status_code})")
 
-    return response_json, False
+    return response_json, None
 
 
 def _check_snapshot_exists(
@@ -448,8 +501,9 @@ def _retry_request(
     query: str, *, what: str, timeout: float, max_retries: int, retry_backoff: float
 ) -> dict[str, Any]:
     response_json: dict[str, Any] | None = None
+    retry_reason: RetryReason | None = None
     for retry in reversed(range(max_retries + 1)):
-        response_json, request_timed_out = _safe_query(query, timeout=timeout)
+        response_json, retry_reason = _safe_query(query, timeout=timeout)
         # Sometimes we do get a response, but it contains a gateway timeout error
         # message (504 or 502 status code)
         if response_json is not None and "errors" in response_json:
@@ -459,20 +513,26 @@ def _retry_request(
                 or error_message.endswith("due to timeout")
                 or error_message == "fetch failed"
             ):
-                request_timed_out = True
-        if not request_timed_out:
+                retry_reason = RetryReason(reason=f"Server error ({error_message})")
+        if retry_reason is None:
             break
         if retry > 0:
+            delay = retry_reason.delay(retry_backoff)
             _write_retry(
                 what=what,
-                reason="Request timed out",
+                reason=retry_reason.reason,
                 retry=retry,
-                backoff=retry_backoff,
+                backoff=delay,
             )
-            time.sleep(retry_backoff)
+            time.sleep(delay)
             retry_backoff *= 2
     else:
-        raise RuntimeError(f"Timeout when {what}.")
+        assert retry_reason is not None
+        raise RuntimeError(
+            gave_up_message(
+                reason=retry_reason.reason, what=what, max_retries=max_retries
+            )
+        )
     if response_json is None:
         raise RuntimeError(f"Error when {what}.")
     assert isinstance(response_json, dict)
@@ -525,6 +585,7 @@ async def _download_file(
     retry_backoff: float,
     semaphore: asyncio.Semaphore,
     head_semaphore: asyncio.Semaphore,
+    cooldown: _HostCooldown,
     query_str: str,
     progress: Progress,
     overall_task: TaskID,
@@ -548,6 +609,7 @@ async def _download_file(
                     verify_size=verify_size,
                     semaphore=semaphore,
                     head_semaphore=head_semaphore,
+                    cooldown=cooldown,
                     query_str=query_str,
                     progress=progress,
                     overall_task=overall_task,
@@ -560,29 +622,25 @@ async def _download_file(
                 )
                 return
             except _RetryableError as err:
-                if isinstance(err.__cause__, niquests.Timeout):
-                    reason = "Request timed out"
-                elif isinstance(err.__cause__, niquests.ConnectionError):
-                    reason = "Could not connect (DNS or network error)"
-                elif err.__cause__ is not None:
-                    reason = str(err.__cause__) or "Error"
-                else:
-                    reason = str(err) or "Error"
+                retry_reason = _retry_reason(err)
                 if attempt < max_retries:
+                    delay = retry_reason.delay(retry_backoff)
+                    if retry_reason.throttled:
+                        cooldown.extend(url, delay)
                     _write_retry(
                         what=f"downloading {remote_path}",
-                        reason=reason,
+                        reason=retry_reason.reason,
                         retry=max_retries - attempt,
-                        backoff=retry_backoff,
+                        backoff=delay,
                     )
-                    await asyncio.sleep(retry_backoff)
+                    await asyncio.sleep(delay)
                     retry_backoff *= 2
                 else:
                     attempts = (
                         "1 retry" if max_retries == 1 else f"{max_retries} retries"
                     )
                     raise _DownloadError(
-                        reason=f"{reason} (failed after {attempts})",
+                        reason=f"{retry_reason.reason} (failed after {attempts})",
                         hint=_resolve_hint(query_str=query_str, debug_hint=debug_hint),
                         url=url,
                     ) from (err.__cause__ or err)
@@ -609,6 +667,7 @@ async def _attempt_download(
     verify_size: bool,
     semaphore: asyncio.Semaphore,
     head_semaphore: asyncio.Semaphore,
+    cooldown: _HostCooldown,
     query_str: str,
     progress: Progress,
     overall_task: TaskID,
@@ -649,6 +708,7 @@ async def _attempt_download(
     # Phase 1: HEAD request to get remote file hash.
     try:
         async with head_semaphore:
+            await cooldown.wait(url)
             response = await client.head(
                 url, headers=user_agent_header, timeout=timeout
             )
@@ -671,7 +731,11 @@ async def _attempt_download(
                     )
                     await response.close()
             if response.status_code in allowed_retry_codes:
-                raise _RetryableError(f"HTTP {response.status_code}")
+                raise _RetryableError(
+                    retry_reason=retry_reason_for_status(
+                        response.status_code, response.headers
+                    )
+                )
             if not response.ok:
                 raise _DownloadError(
                     reason=f"HEAD request failed with HTTP {response.status_code}",
@@ -772,6 +836,7 @@ async def _attempt_download(
     # Phase 3: GET request to download the file (re-acquires semaphore).
     try:
         async with semaphore:
+            await cooldown.wait(url)
             response = await client.get(
                 url, headers=request_headers, timeout=timeout, stream=True
             )
@@ -797,7 +862,11 @@ async def _attempt_download(
             # async context manager (3.19).
             try:
                 if response.status_code in allowed_retry_codes:
-                    raise _RetryableError(f"HTTP {response.status_code}")
+                    raise _RetryableError(
+                        retry_reason=retry_reason_for_status(
+                            response.status_code, response.headers
+                        )
+                    )
                 if not response.ok:
                     raise _DownloadError(
                         reason=f"HTTP {response.status_code} when trying to download",
@@ -1076,6 +1145,7 @@ async def _download_files(
     # HEAD requests use a separate, higher-limit semaphore so they complete
     # quickly without blocking file downloads.
     head_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_HEAD_REQUESTS)
+    cooldown = _HostCooldown()
     normalized_query_str = " ".join(shlex.split(query_str, posix=False))
 
     # Collect file metadata before creating tasks so the overall progress
@@ -1145,6 +1215,7 @@ async def _download_files(
                     retry_backoff=retry_backoff,
                     semaphore=semaphore,
                     head_semaphore=head_semaphore,
+                    cooldown=cooldown,
                     query_str=normalized_query_str,
                     progress=progress,
                     overall_task=overall_task,

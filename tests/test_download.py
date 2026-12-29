@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -18,7 +19,7 @@ from rich.progress import Progress, TaskID
 
 import openneuro
 import openneuro._config
-from openneuro import _download
+from openneuro import _download, _http
 from openneuro._download import (
     _download_file,
     _format_size,
@@ -1038,6 +1039,7 @@ def _mock_gql_response(request):
     params = request.param
     mock_response = MagicMock()
     mock_response.status_code = params["status_code"]
+    mock_response.headers = params.get("headers", {})
     if "json_error" in params:
         mock_response.json.side_effect = params["json_error"]
     else:
@@ -1060,10 +1062,10 @@ def _mock_gql_response(request):
 @pytest.mark.usefixtures("_no_token")
 def test_safe_query_posts_json_payload(_mock_gql_response):
     """Test that _safe_query sends a correct JSON POST to the GraphQL endpoint."""
-    result, timed_out = _download._safe_query("query { test }")
+    result, retry_reason = _download._safe_query("query { test }")
 
     assert result == {"data": {"dataset": {}}}
-    assert timed_out is False
+    assert retry_reason is None
     _mock_gql_response.post.assert_called_once_with(
         _download.gql_url,
         json={"query": "query { test }"},
@@ -1074,17 +1076,70 @@ def test_safe_query_posts_json_payload(_mock_gql_response):
 
 
 @pytest.mark.parametrize(
-    "_mock_gql_response",
-    [{"status_code": 502}],
-    indirect=True,
+    ("_mock_gql_response", "expected"),
+    [
+        pytest.param(
+            {"status_code": 502},
+            _http.RetryReason(reason="HTTP 502"),
+            id="502",
+        ),
+        pytest.param(
+            {"status_code": 429, "headers": {"Retry-After": "7"}},
+            _http.RetryReason(
+                reason="Rate limited (HTTP 429)", retry_after=7.0, throttled=True
+            ),
+            id="429",
+        ),
+    ],
+    indirect=["_mock_gql_response"],
 )
 @pytest.mark.usefixtures("_no_token", "_mock_gql_response")
-def test_safe_query_retries_on_retryable_status():
-    """Test that _safe_query returns (None, True) for retryable HTTP status codes."""
-    result, timed_out = _download._safe_query("query { test }")
+def test_safe_query_retries_on_retryable_status(expected: _http.RetryReason):
+    """_safe_query reports why a retryable HTTP status is worth retrying."""
+    result, retry_reason = _download._safe_query("query { test }")
 
     assert result is None
-    assert timed_out is True
+    assert retry_reason == expected
+
+
+def test_retry_request_honours_retry_after():
+    """GraphQL retries wait as long as `Retry-After` asks, if that is longer."""
+    rate_limited = _http.RetryReason(
+        reason="Rate limited (HTTP 429)", retry_after=5.0, throttled=True
+    )
+    with (
+        patch.object(
+            _download,
+            "_safe_query",
+            side_effect=[(None, rate_limited), ({"data": {}}, None)],
+        ),
+        patch.object(_download.time, "sleep") as sleep,
+    ):
+        result = _download._retry_request(
+            "query {}", what="testing", timeout=1.0, max_retries=1, retry_backoff=0.5
+        )
+
+    assert result == {"data": {}}
+    sleep.assert_called_once_with(5.0)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("3", 3.0, id="seconds"),
+        pytest.param(" 1.5 ", 1.5, id="fractional"),
+        pytest.param("-4", 0.0, id="negative"),
+        pytest.param("100000", _http.MAX_RETRY_AFTER, id="capped"),
+        pytest.param("Thu, 01 Jan 1970 00:00:30 GMT", 20.0, id="http-date"),
+        pytest.param("Thu, 01 Jan 1970 00:00:00 GMT", 0.0, id="past-date"),
+        pytest.param("soon", None, id="garbage"),
+        pytest.param("nan", None, id="nan"),
+        pytest.param(None, None, id="missing"),
+    ],
+)
+def test_parse_retry_after(value: str | None, expected: float | None):
+    """`Retry-After` accepts seconds or an HTTP-date, clamped to a sane range."""
+    assert _http.parse_retry_after(value, now=10.0) == expected
 
 
 @pytest.mark.parametrize(
@@ -1104,6 +1159,7 @@ def _make_fake_client(
     file_content: bytes,
     fail_head_n_times: int = 0,
     fail_head_status_code: int | None = None,
+    fail_head_headers: dict[str, str] | None = None,
 ):
     """Create a mock `niquests.AsyncSession` for download tests.
 
@@ -1116,6 +1172,8 @@ def _make_fake_client(
     fail_head_status_code
         If set, failing HEAD requests return this HTTP status code instead
         of raising `niquests.ReadTimeout`.
+    fail_head_headers
+        Headers of the failing HEAD responses (e.g. `Retry-After`).
 
     """
     head_call_count = 0
@@ -1128,7 +1186,7 @@ def _make_fake_client(
                 resp = MagicMock()
                 resp.status_code = fail_head_status_code
                 resp.ok = fail_head_status_code < 400
-                resp.headers = {}
+                resp.headers = fail_head_headers or {}
                 return resp
             raise niquests.ReadTimeout("simulated timeout")
         resp = MagicMock()
@@ -1249,6 +1307,7 @@ def _run_download_file(
                 retry_backoff=0.0,
                 semaphore=semaphore,
                 head_semaphore=head_semaphore,
+                cooldown=_download._HostCooldown(),
                 query_str="test query",
                 progress=progress,
                 overall_task=overall_task,
@@ -1299,6 +1358,67 @@ def test_head_retryable_status_code(tmp_path: Path):
     _run_download_file(tmp_path, mock_client)
 
     assert (tmp_path / "test.txt").read_bytes() == b"hello"
+
+
+def test_rate_limit_honours_retry_after(tmp_path: Path):
+    """A 429 is retried after waiting as long as its `Retry-After` asks."""
+    mock_client = _make_fake_client(
+        file_content=b"hello",
+        fail_head_n_times=1,
+        fail_head_status_code=429,
+        fail_head_headers={"Retry-After": "3"},
+    )
+    delays: list[float] = []
+    clock = [0.0]
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        clock[0] += delay
+
+    with (
+        patch.object(_download.asyncio, "sleep", fake_sleep),
+        patch.object(_download.time, "monotonic", lambda: clock[0]),
+    ):
+        _run_download_file(tmp_path, mock_client)
+
+    assert (tmp_path / "test.txt").read_bytes() == b"hello"
+    assert delays == [3.0]
+
+
+def test_rate_limit_pauses_all_downloads_from_host(tmp_path: Path):
+    """After a 429, no download may hit that host until `Retry-After` elapses."""
+    retry_after = 0.3
+    client = _make_fake_client(
+        file_content=b"hello",
+        fail_head_n_times=1,
+        fail_head_status_code=429,
+        fail_head_headers={"Retry-After": str(retry_after)},
+    )
+    head = client.head
+    head_times: list[float] = []
+
+    async def timed_head(url, **kwargs):
+        head_times.append(time.monotonic())
+        return await head(url, **kwargs)
+
+    client.head = timed_head
+    files = [
+        DatasetFile(
+            filename=f"file_{i}.txt",
+            urls=[f"https://example.com/file_{i}.txt"],
+            size=5,
+            id=f"id_{i}",
+        )
+        for i in range(3)
+    ]
+
+    failures, _ = _run_download_files(tmp_path, client, files)
+
+    assert not failures
+    first, *rest = head_times
+    assert len(rest) == 3  # the other two files, plus the rate-limited retry
+    # Allow for timer granularity, but well above a no-wait retry.
+    assert min(rest) - first >= retry_after * 0.9
 
 
 def test_head_non_retryable_status_code(tmp_path: Path):
