@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from openneuro import _download, _nemar
+from openneuro import _download, _http, _nemar
 from openneuro._download import (
     _apply_nemar_checksums,
     _get_local_tag,
@@ -375,7 +375,7 @@ def test_get_json_rate_limited_honours_retry_after():
     client = _mock_session(429, headers={"Retry-After": "4"})
     with (
         patch.object(_nemar.niquests, "Session", return_value=client),
-        patch.object(_nemar.time, "sleep") as sleep,
+        patch.object(_http.time, "sleep") as sleep,
     ):
         with pytest.raises(RuntimeError, match=r"Rate limited \(HTTP 429\)"):
             _nemar._get_json(
@@ -386,6 +386,25 @@ def test_get_json_rate_limited_honours_retry_after():
                 retry_backoff=0.5,
             )
     sleep.assert_called_once_with(4.0)
+
+
+def test_get_checksums_ignores_retry_after():
+    """Optional checksums must not wait out a long rate limit (gh-312)."""
+    client = _mock_session(429, headers={"Retry-After": "120"})
+    with (
+        patch.object(_nemar.niquests, "Session", return_value=client),
+        patch.object(_http.time, "sleep") as sleep,
+    ):
+        checksums = _nemar.get_checksums(
+            dataset_id="ds004840",
+            tag="1.0.0",
+            max_retries=1,
+            retry_backoff=0.5,
+            metadata_timeout=1.0,
+        )
+
+    assert checksums == {}
+    sleep.assert_called_once_with(0.5)
 
 
 def test_get_json_raises_on_non_json():

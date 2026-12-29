@@ -58,9 +58,10 @@ from openneuro._http import (
     RetryReason,
     allowed_retry_codes,
     allowed_retry_exceptions,
-    gave_up_message,
+    failed_after,
     retry_reason_for_exception,
     retry_reason_for_status,
+    retry_sync,
 )
 from openneuro._http import user_agent_header as user_agent_header
 from openneuro._models import ChecksumAlgorithm, DatasetFile, Snapshot
@@ -104,6 +105,10 @@ class _HostCooldown:
     When a host rate-limits us (or asks us to wait via `Retry-After`), every
     download from that host holds off, rather than each one tripping the limit
     again — and burning one of its retries — before backing off on its own.
+
+    Downloads wait while holding their semaphore slot, so they resume one slot
+    at a time rather than all at once. That would also hold up other hosts, but
+    each download source serves its files from a single host.
     """
 
     def __init__(self) -> None:
@@ -500,9 +505,7 @@ def _get_openneuro_metadata(
 def _retry_request(
     query: str, *, what: str, timeout: float, max_retries: int, retry_backoff: float
 ) -> dict[str, Any]:
-    response_json: dict[str, Any] | None = None
-    retry_reason: RetryReason | None = None
-    for retry in reversed(range(max_retries + 1)):
+    def attempt() -> tuple[dict[str, Any] | None, RetryReason | None]:
         response_json, retry_reason = _safe_query(query, timeout=timeout)
         # Sometimes we do get a response, but it contains a gateway timeout error
         # message (504 or 502 status code)
@@ -513,26 +516,12 @@ def _retry_request(
                 or error_message.endswith("due to timeout")
                 or error_message == "fetch failed"
             ):
-                retry_reason = RetryReason(reason=f"Server error ({error_message})")
-        if retry_reason is None:
-            break
-        if retry > 0:
-            delay = retry_reason.delay(retry_backoff)
-            _write_retry(
-                what=what,
-                reason=retry_reason.reason,
-                retry=retry,
-                backoff=delay,
-            )
-            time.sleep(delay)
-            retry_backoff *= 2
-    else:
-        assert retry_reason is not None
-        raise RuntimeError(
-            gave_up_message(
-                reason=retry_reason.reason, what=what, max_retries=max_retries
-            )
-        )
+                return None, RetryReason(reason=f"Server error ({error_message})")
+        return response_json, retry_reason
+
+    response_json = retry_sync(
+        attempt, what=what, max_retries=max_retries, retry_backoff=retry_backoff
+    )
     if response_json is None:
         raise RuntimeError(f"Error when {what}.")
     assert isinstance(response_json, dict)
@@ -623,10 +612,12 @@ async def _download_file(
                 return
             except _RetryableError as err:
                 retry_reason = _retry_reason(err)
+                delay = retry_reason.delay(retry_backoff)
+                # Pause the other downloads from this host even if this file is
+                # out of retries: they would otherwise run into the limit, too.
+                if retry_reason.throttled:
+                    cooldown.extend(url, delay)
                 if attempt < max_retries:
-                    delay = retry_reason.delay(retry_backoff)
-                    if retry_reason.throttled:
-                        cooldown.extend(url, delay)
                     _write_retry(
                         what=f"downloading {remote_path}",
                         reason=retry_reason.reason,
@@ -636,11 +627,8 @@ async def _download_file(
                     await asyncio.sleep(delay)
                     retry_backoff *= 2
                 else:
-                    attempts = (
-                        "1 retry" if max_retries == 1 else f"{max_retries} retries"
-                    )
                     raise _DownloadError(
-                        reason=f"{retry_reason.reason} (failed after {attempts})",
+                        reason=retry_reason.reason + failed_after(max_retries),
                         hint=_resolve_hint(query_str=query_str, debug_hint=debug_hint),
                         url=url,
                     ) from (err.__cause__ or err)
@@ -1567,7 +1555,8 @@ def download(
         Whether to check if the downloaded file size matches what the server
         announced.
     max_retries
-        Try the specified number of times to download a file before failing.
+        How many times to retry a request that failed transiently (timeouts,
+        connection errors, server errors, rate limiting) before giving up.
     max_concurrent_downloads
         The maximum number of downloads to run in parallel.
     metadata_timeout

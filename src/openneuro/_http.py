@@ -1,4 +1,4 @@
-"""HTTP constants shared by the metadata and download paths.
+"""HTTP constants and retry helpers shared by the metadata and download paths.
 
 These live in their own module so that `_download` and `_nemar` can both use
 them without importing one another.
@@ -14,11 +14,15 @@ import datetime
 import email.utils
 import math
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import TypeVar
 
 import niquests
 
 from openneuro import __version__
+from openneuro._console import _write_retry
+
+_T = TypeVar("_T")
 
 user_agent_header: dict[str, str] = {"user-agent": f"openneuro-py/{__version__}"}
 
@@ -117,9 +121,45 @@ def retry_reason_for_exception(exc: BaseException) -> RetryReason:
     return RetryReason(reason=reason)
 
 
-def gave_up_message(*, reason: str, what: str, max_retries: int) -> str:
-    """Build the final error message once all retries are exhausted."""
+def failed_after(max_retries: int) -> str:
+    """Suffix noting how many retries were spent, or nothing if none were."""
     if max_retries == 0:
-        return f"{reason} when {what}."
+        return ""
     retries = "1 retry" if max_retries == 1 else f"{max_retries} retries"
-    return f"{reason} when {what} (failed after {retries})."
+    return f" (failed after {retries})"
+
+
+def retry_sync(
+    attempt: Callable[[], tuple[_T, RetryReason | None]],
+    *,
+    what: str,
+    max_retries: int,
+    retry_backoff: float,
+    honour_retry_after: bool = True,
+) -> _T:
+    """Call `attempt` until it succeeds, backing off between tries.
+
+    `attempt` returns its result, plus a `RetryReason` if it is worth retrying.
+    Raises `RuntimeError` once all retries are spent.
+
+    Pass `honour_retry_after=False` for optional lookups, so that a long
+    `Retry-After` cannot hold up a download over something it can do without.
+    """
+    retries_left = max_retries
+    while True:
+        result, retry_reason = attempt()
+        if retry_reason is None:
+            return result
+        if retries_left == 0:
+            raise RuntimeError(
+                f"{retry_reason.reason} when {what}{failed_after(max_retries)}."
+            )
+        delay = (
+            retry_reason.delay(retry_backoff) if honour_retry_after else retry_backoff
+        )
+        _write_retry(
+            what=what, reason=retry_reason.reason, retry=retries_left, backoff=delay
+        )
+        time.sleep(delay)
+        retry_backoff *= 2
+        retries_left -= 1

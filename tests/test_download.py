@@ -1113,7 +1113,7 @@ def test_retry_request_honours_retry_after():
             "_safe_query",
             side_effect=[(None, rate_limited), ({"data": {}}, None)],
         ),
-        patch.object(_download.time, "sleep") as sleep,
+        patch.object(_http.time, "sleep") as sleep,
     ):
         result = _download._retry_request(
             "query {}", what="testing", timeout=1.0, max_retries=1, retry_backoff=0.5
@@ -1385,7 +1385,15 @@ def test_rate_limit_honours_retry_after(tmp_path: Path):
     assert delays == [3.0]
 
 
-def test_rate_limit_pauses_all_downloads_from_host(tmp_path: Path):
+@pytest.mark.parametrize(
+    "max_retries",
+    [
+        pytest.param(1, id="retried"),
+        # The rate-limited file gives up, but must still pause the others.
+        pytest.param(0, id="out-of-retries"),
+    ],
+)
+def test_rate_limit_pauses_all_downloads_from_host(tmp_path: Path, max_retries: int):
     """After a 429, no download may hit that host until `Retry-After` elapses."""
     retry_after = 0.3
     client = _make_fake_client(
@@ -1412,11 +1420,12 @@ def test_rate_limit_pauses_all_downloads_from_host(tmp_path: Path):
         for i in range(3)
     ]
 
-    failures, _ = _run_download_files(tmp_path, client, files)
+    failures, _ = _run_download_files(tmp_path, client, files, max_retries=max_retries)
 
-    assert not failures
+    assert len(failures) == (1 if max_retries == 0 else 0)
     first, *rest = head_times
-    assert len(rest) == 3  # the other two files, plus the rate-limited retry
+    # The other two files, plus the rate-limited retry if there is one.
+    assert len(rest) == 2 + max_retries
     # Allow for timer granularity, but well above a no-wait retry.
     assert min(rest) - first >= retry_after * 0.9
 

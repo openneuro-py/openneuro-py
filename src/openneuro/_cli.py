@@ -64,7 +64,11 @@ def download_cli(
     max_retries: Annotated[
         int,
         typer.Option(
-            help="Try the specified number of times to download a file before failing.",
+            help=(
+                "How many times to retry a request that failed transiently "
+                "(timeouts, connection errors, server errors, rate limiting) "
+                "before giving up."
+            ),
         ),
     ] = 5,
     max_concurrent_downloads: Annotated[
