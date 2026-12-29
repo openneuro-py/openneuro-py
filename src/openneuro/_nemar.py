@@ -221,6 +221,7 @@ def get_metadata(
         connection errors, server errors, rate limiting).
     retry_backoff
         Seconds to wait before the first retry; doubled on each subsequent one.
+        A server's `Retry-After` can make a wait longer.
     metadata_timeout
         Per-request timeout in seconds.
     honour_retry_after
@@ -384,6 +385,7 @@ def get_checksums(
         connection errors, server errors, rate limiting).
     retry_backoff
         Seconds to wait before the first retry; doubled on each subsequent one.
+        A server's `Retry-After` is ignored, as the checksums are optional.
     metadata_timeout
         Per-request timeout in seconds.
 

@@ -1285,6 +1285,8 @@ def _run_download_file(
     semaphore: asyncio.Semaphore | None = None,
     head_semaphore: asyncio.Semaphore | None = None,
     remote_file_size: int | None = 5,
+    retry_backoff: float = 0.0,
+    cooldown: _download._HostCooldown | None = None,
 ) -> _download._DownloadStats:
     """Run `_download_file` with a mocked client; return the download stats."""
     if semaphore is None:
@@ -1304,10 +1306,10 @@ def _run_download_file(
                 verify_hash=False,
                 verify_size=False,
                 max_retries=3,
-                retry_backoff=0.0,
+                retry_backoff=retry_backoff,
                 semaphore=semaphore,
                 head_semaphore=head_semaphore,
-                cooldown=_download._HostCooldown(),
+                cooldown=cooldown or _download._HostCooldown(),
                 query_str="test query",
                 progress=progress,
                 overall_task=overall_task,
@@ -1383,6 +1385,26 @@ def test_rate_limit_honours_retry_after(tmp_path: Path):
 
     assert (tmp_path / "test.txt").read_bytes() == b"hello"
     assert delays == [3.0]
+
+
+def test_host_pause_follows_retry_after_not_own_backoff(tmp_path: Path):
+    """Other downloads pause as long as the server asked, not this file's backoff."""
+    mock_client = _make_fake_client(
+        file_content=b"hello",
+        fail_head_n_times=1,
+        fail_head_status_code=503,
+        fail_head_headers={"Retry-After": "1"},
+    )
+    cooldown = _download._HostCooldown()
+    pauses: list[float] = []
+
+    with (
+        patch.object(cooldown, "extend", lambda url, seconds: pauses.append(seconds)),
+        patch.object(_download.asyncio, "sleep", AsyncMock()),
+    ):
+        _run_download_file(tmp_path, mock_client, retry_backoff=10.0, cooldown=cooldown)
+
+    assert pauses == [1.0]
 
 
 @pytest.mark.parametrize(

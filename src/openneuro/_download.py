@@ -78,25 +78,17 @@ _T = TypeVar("_T")
 class _RetryableError(Exception):
     """Raised inside _attempt_download to signal the caller should retry.
 
-    `retry_reason` is set for retryable HTTP statuses, so the caller can honour
-    the server's `Retry-After` and pause other downloads from a throttling host.
+    Always carries a `retry_reason`: callers pass one for retryable HTTP
+    statuses and network errors, so the retry can honour the server's
+    `Retry-After` and pause other downloads from a throttling host. Otherwise
+    it is built from `message`.
     """
 
     def __init__(
         self, message: str = "", *, retry_reason: RetryReason | None = None
     ) -> None:
-        if not message and retry_reason is not None:
-            message = retry_reason.reason
-        super().__init__(message)
-        self.retry_reason = retry_reason
-
-
-def _retry_reason(err: _RetryableError) -> RetryReason:
-    if err.retry_reason is not None:
-        return err.retry_reason
-    if err.__cause__ is not None:
-        return retry_reason_for_exception(err.__cause__)
-    return RetryReason(reason=str(err) or "Error")
+        self.retry_reason = retry_reason or RetryReason(reason=message or "Error")
+        super().__init__(self.retry_reason.reason)
 
 
 class _HostCooldown:
@@ -108,7 +100,7 @@ class _HostCooldown:
 
     Downloads wait while holding their semaphore slot, so they resume one slot
     at a time rather than all at once. That would also hold up other hosts, but
-    each download source serves its files from a single host.
+    in practice a download's files all come from a single host.
     """
 
     def __init__(self) -> None:
@@ -611,12 +603,19 @@ async def _download_file(
                 )
                 return
             except _RetryableError as err:
-                retry_reason = _retry_reason(err)
+                retry_reason = err.retry_reason
                 delay = retry_reason.delay(retry_backoff)
                 # Pause the other downloads from this host even if this file is
                 # out of retries: they would otherwise run into the limit, too.
+                # Pause for as long as the server asked, not for this file's own
+                # (possibly much longer) backoff.
                 if retry_reason.throttled:
-                    cooldown.extend(url, delay)
+                    cooldown.extend(
+                        url,
+                        delay
+                        if retry_reason.retry_after is None
+                        else retry_reason.retry_after,
+                    )
                 if attempt < max_retries:
                     _write_retry(
                         what=f"downloading {remote_path}",
