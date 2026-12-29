@@ -827,13 +827,15 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
                 if task.id == task_id and task.description == "Overall":
                     seen.append(task.completed)
 
+    # An ETag that cannot match the body, so every attempt mismatches.
+    client = _make_dataset_client(bodies={name: b"x" * 100}, etag="0" * 32)
+    client.head = AsyncMock(wraps=client.head)
     with patch.object(
         _download, "_make_progress", lambda: _RecordingProgress(disable=True)
     ):
         failures, _ = _run_download_files(
             tmp_path,
-            # An etag that cannot match the body, so every attempt mismatches.
-            _make_dataset_client(bodies={name: b"x" * 100}, etag="0" * 32),
+            client,
             files,
             verify_hash=True,
             max_retries=max_retries,
@@ -841,6 +843,7 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
 
     assert len(failures) == 1
     assert "Hash mismatch" in failures[0][1].reason
+    assert client.head.await_count == max_retries + 1  # Refresh a suspect ETag.
     assert f"{max_retries} retries" in failures[0][1].reason
     # Every attempt streams the full file, but the bar must never run past it.
     assert max(seen) == 100
@@ -1455,6 +1458,46 @@ def test_rate_limit_honours_retry_after(tmp_path: Path):
 
     assert (tmp_path / "test.txt").read_bytes() == b"hello"
     sleep.assert_awaited_once_with(3.0)
+
+
+@pytest.mark.parametrize("s3_probe", [False, True], ids=["head", "s3-probe"])
+def test_rate_limited_get_reuses_probe(tmp_path: Path, s3_probe: bool):
+    """With one request per window, a repeated probe would starve the GET."""
+    client = _make_fake_client(file_content=b"hello")
+    original_get = client.get
+    calls = []
+    available = True
+    clock = 0.0
+
+    async def request(url, *, headers, **kwargs):
+        nonlocal available
+        is_head = not kwargs.get("stream")
+        calls.append("HEAD" if is_head else headers.get("Range", "GET"))
+        if is_head and s3_probe:
+            return MagicMock(status_code=403)
+        if not available:
+            return AsyncMock(status_code=429, url=url, headers={"Retry-After": "1"})
+        available = False
+        if is_head or "Range" in headers:
+            return AsyncMock(status_code=200, ok=True, headers={})
+        return await original_get(url, headers=headers, **kwargs)
+
+    async def wait(seconds):
+        nonlocal available, clock
+        assert seconds == 1
+        clock += seconds
+        available = True
+
+    client.head = client.get = request
+    with (
+        patch.object(_download.asyncio, "sleep", wait),
+        patch("time.monotonic", lambda: clock),
+    ):
+        _run_download_file(tmp_path, client)
+
+    probe = ["HEAD", "bytes=0-0"] if s3_probe else ["HEAD"]
+    assert calls == [*probe, "GET", "GET"]
+    assert (tmp_path / "test.txt").read_bytes() == b"hello"
 
 
 def test_head_non_retryable_status_code(tmp_path: Path):

@@ -103,6 +103,8 @@ class _ResumeState:
     """
 
     require_full_get: bool = False
+    # None means not yet probed; an empty string means no ETag was returned.
+    etag: str | None = None
 
 
 def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
@@ -664,34 +666,36 @@ async def _attempt_download(
             raise error
         return response
 
-    # Phase 1: HEAD request to get remote file hash.
-    try:
-        async with head_semaphore:
-            response = await client.head(
-                url, headers=user_agent_header, timeout=timeout
-            )
-            if error := retry_error(response):
-                raise error
-            if response.status_code == 403:
-                # A pre-signed S3 URL is signed for GET only, so S3 refuses a
-                # HEAD of it (gh-385). A one-byte ranged GET returns the same
-                # headers (including the `ETag`) without the body.
-                response = await get({**user_agent_header, "Range": "bytes=0-0"})
-                await response.close()
-                if response.status_code == 416:
-                    # The range is unsatisfiable for an empty object, so a
-                    # plain GET (whose body is empty anyway) is needed.
-                    response = await get(user_agent_header)
-                    await response.close()
-            if not response.ok:
-                raise _DownloadError(
-                    reason=f"HEAD request failed with HTTP {response.status_code}",
-                    hint=hint,
-                    url=url,
+    # Phase 1: Probe once per file. After a rate-limited GET, repeating the
+    # probe could consume the only request allowed in the next window.
+    if resume.etag is None:
+        try:
+            async with head_semaphore:
+                response = await client.head(
+                    url, headers=user_agent_header, timeout=timeout
                 )
-            headers = response.headers
-    except allowed_retry_exceptions as exc:
-        raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
+                if error := retry_error(response):
+                    raise error
+                if response.status_code == 403:
+                    # A pre-signed S3 URL is signed for GET only, so S3 refuses a
+                    # HEAD of it (gh-385). A one-byte ranged GET returns the same
+                    # headers (including the `ETag`) without the body.
+                    response = await get({**user_agent_header, "Range": "bytes=0-0"})
+                    await response.close()
+                    if response.status_code == 416:
+                        # The range is unsatisfiable for an empty object, so a
+                        # plain GET (whose body is empty anyway) is needed.
+                        response = await get(user_agent_header)
+                        await response.close()
+                if not response.ok:
+                    raise _DownloadError(
+                        reason=f"HEAD request failed with HTTP {response.status_code}",
+                        hint=hint,
+                        url=url,
+                    )
+                resume.etag = response.headers.get("etag") or ""
+        except allowed_retry_exceptions as exc:
+            raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
 
     if (
         checksum is not None
@@ -709,11 +713,8 @@ async def _attempt_download(
         # holds the MD5 for single-part uploads. Multipart uploads instead give
         # a "<hash>-<parts>" digest that is not an MD5 of the contents, so only
         # a bare 32-character hex value can be trusted here.
-        etag = headers.get("etag")
-        etag_hash = etag.strip('"') if etag is not None else None
-        remote_file_hash = (
-            etag_hash if (etag_hash is not None and len(etag_hash) == 32) else None
-        )
+        etag_hash = resume.etag.strip('"')
+        remote_file_hash = etag_hash if len(etag_hash) == 32 else None
         hash_algorithm = "md5"
 
     # Phase 2: Local file check (no semaphore held — allows other tasks
@@ -963,6 +964,7 @@ async def _retrieve_and_write_to_disk(
         if verify_hash and remote_file_hash is not None:
             got = hash.hexdigest()
             if got != remote_file_hash:
+                resume.etag = None  # Recheck the remote hash on the next attempt.
                 raise _RetryableError(
                     f"Hash mismatch for {remote_path}: "
                     f"expected {remote_file_hash}, got {got}"
