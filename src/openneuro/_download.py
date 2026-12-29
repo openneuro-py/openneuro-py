@@ -103,6 +103,8 @@ class _ResumeState:
     """
 
     require_full_get: bool = False
+    # Remember which metadata request the server accepts across retries.
+    probe_method: Literal["head", "range", "get"] = "head"
     # None means not yet probed; an empty string means no ETag was returned.
     etag: str | None = None
 
@@ -671,22 +673,25 @@ async def _attempt_download(
     if resume.etag is None:
         try:
             async with head_semaphore:
-                response = await client.head(
-                    url, headers=user_agent_header, timeout=timeout
-                )
-                if error := retry_error(response):
-                    raise error
-                if response.status_code == 403:
-                    # A pre-signed S3 URL is signed for GET only, so S3 refuses a
-                    # HEAD of it (gh-385). A one-byte ranged GET returns the same
-                    # headers (including the `ETag`) without the body.
+                if resume.probe_method == "head":
+                    response = await client.head(
+                        url, headers=user_agent_header, timeout=timeout
+                    )
+                    if error := retry_error(response):
+                        raise error
+                    if response.status_code == 403:
+                        # S3 pre-signed GET URLs may reject HEAD (gh-385).
+                        resume.probe_method = "range"
+                if resume.probe_method == "range":
+                    # A one-byte GET returns the same headers, including the ETag.
                     response = await get({**user_agent_header, "Range": "bytes=0-0"})
-                    await response.close()
                     if response.status_code == 416:
-                        # The range is unsatisfiable for an empty object, so a
-                        # plain GET (whose body is empty anyway) is needed.
-                        response = await get(user_agent_header)
-                        await response.close()
+                        # An empty object has no satisfiable byte range.
+                        resume.probe_method = "get"
+                    await response.close()
+                if resume.probe_method == "get":
+                    response = await get(user_agent_header)
+                    await response.close()
                 if not response.ok:
                     raise _DownloadError(
                         reason=f"HEAD request failed with HTTP {response.status_code}",

@@ -1460,10 +1460,34 @@ def test_rate_limit_honours_retry_after(tmp_path: Path):
     sleep.assert_awaited_once_with(3.0)
 
 
-@pytest.mark.parametrize("s3_probe", [False, True], ids=["head", "s3-probe"])
-def test_rate_limited_get_reuses_probe(tmp_path: Path, s3_probe: bool):
-    """With one request per window, a repeated probe would starve the GET."""
-    client = _make_fake_client(file_content=b"hello")
+@pytest.mark.parametrize(
+    "head_status, count_head, body, expected_calls",
+    [
+        pytest.param(200, True, b"hello", ["HEAD", "GET", "GET"], id="head"),
+        pytest.param(
+            403, False, b"hello", ["HEAD", "bytes=0-0", "GET", "GET"], id="s3-probe"
+        ),
+        pytest.param(
+            403,
+            True,
+            b"hello",
+            ["HEAD", "bytes=0-0", "bytes=0-0", "GET", "GET"],
+            id="limited-range-probe",
+        ),
+        pytest.param(
+            403,
+            False,
+            b"",
+            ["HEAD", "bytes=0-0", "GET", "GET", "GET", "GET"],
+            id="limited-empty-probe",
+        ),
+    ],
+)
+def test_rate_limited_get_reuses_probe(
+    tmp_path: Path, head_status, count_head, body, expected_calls
+):
+    """With one request per window, retry only the step that was throttled."""
+    client = _make_fake_client(file_content=body)
     original_get = client.get
     calls = []
     available = True
@@ -1473,11 +1497,14 @@ def test_rate_limited_get_reuses_probe(tmp_path: Path, s3_probe: bool):
         nonlocal available
         is_head = not kwargs.get("stream")
         calls.append("HEAD" if is_head else headers.get("Range", "GET"))
-        if is_head and s3_probe:
+        if not is_head or count_head:
+            if not available:
+                return AsyncMock(status_code=429, url=url, headers={"Retry-After": "1"})
+            available = False
+        if is_head and head_status == 403:
             return MagicMock(status_code=403)
-        if not available:
-            return AsyncMock(status_code=429, url=url, headers={"Retry-After": "1"})
-        available = False
+        if "Range" in headers and not body:
+            return AsyncMock(status_code=416, ok=False)
         if is_head or "Range" in headers:
             return AsyncMock(status_code=200, ok=True, headers={})
         return await original_get(url, headers=headers, **kwargs)
@@ -1493,11 +1520,10 @@ def test_rate_limited_get_reuses_probe(tmp_path: Path, s3_probe: bool):
         patch.object(_download.asyncio, "sleep", wait),
         patch("time.monotonic", lambda: clock),
     ):
-        _run_download_file(tmp_path, client)
+        _run_download_file(tmp_path, client, remote_file_size=len(body))
 
-    probe = ["HEAD", "bytes=0-0"] if s3_probe else ["HEAD"]
-    assert calls == [*probe, "GET", "GET"]
-    assert (tmp_path / "test.txt").read_bytes() == b"hello"
+    assert calls == expected_calls
+    assert (tmp_path / "test.txt").read_bytes() == body
 
 
 def test_head_non_retryable_status_code(tmp_path: Path):
