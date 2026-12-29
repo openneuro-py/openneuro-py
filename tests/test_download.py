@@ -1448,6 +1448,7 @@ def test_host_pause_follows_retry_after_not_own_backoff(tmp_path: Path):
     assert pauses == [1.0]
 
 
+@pytest.mark.parametrize("phase", ["head", "s3-probe", "get"])
 @pytest.mark.parametrize(
     "max_retries",
     [
@@ -1456,23 +1457,43 @@ def test_host_pause_follows_retry_after_not_own_backoff(tmp_path: Path):
         pytest.param(0, id="out-of-retries"),
     ],
 )
-def test_rate_limit_pauses_all_downloads_from_host(tmp_path: Path, max_retries: int):
+def test_rate_limit_pauses_all_downloads_from_host(
+    tmp_path: Path, max_retries: int, phase: str
+):
     """After a 429, no download may hit that host until `Retry-After` elapses."""
     retry_after = 0.3
-    client = _make_fake_client(
-        file_content=b"hello",
-        fail_head_n_times=1,
-        fail_head_status_code=429,
-        fail_head_headers={"Retry-After": str(retry_after)},
+    client = _make_fake_client(file_content=b"hello")
+    limited = AsyncMock(
+        status_code=429, ok=False, headers={"Retry-After": str(retry_after)}
     )
-    head = client.head
+
+    # Give another file a chance to start while the 429 is being closed.
+    async def close():
+        await asyncio.sleep(0)
+        if max_retries == 0:
+            # A cleanup failure must not replace the original HTTP error.
+            raise niquests.ConnectionError()
+
+    limited.close.side_effect = close
+    head, get = client.head, client.get
     head_times: list[float] = []
 
     async def timed_head(url, **kwargs):
         head_times.append(time.monotonic())
+        if len(head_times) == 1:
+            if phase == "head":
+                return limited
+            if phase == "s3-probe":
+                return MagicMock(status_code=403)
         return await head(url, **kwargs)
 
+    async def throttled_get(url, **kwargs):
+        if len(head_times) == 1:
+            return limited
+        return await get(url, **kwargs)
+
     client.head = timed_head
+    client.get = throttled_get
     files = [
         DatasetFile(
             filename=f"file_{i}.txt",
@@ -1486,6 +1507,10 @@ def test_rate_limit_pauses_all_downloads_from_host(tmp_path: Path, max_retries: 
     failures, _ = _run_download_files(tmp_path, client, files, max_retries=max_retries)
 
     assert len(failures) == (1 if max_retries == 0 else 0)
+    if failures:
+        assert failures[0][1].reason == "Rate limited (HTTP 429)"
+    if phase != "head":
+        limited.close.assert_awaited_once()
     first, *rest = head_times
     # The other two files, plus the rate-limited retry if there is one.
     assert len(rest) == 2 + max_retries

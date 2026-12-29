@@ -591,6 +591,7 @@ async def _download_file(
                     semaphore=semaphore,
                     head_semaphore=head_semaphore,
                     cooldown=cooldown,
+                    retry_backoff=retry_backoff,
                     query_str=query_str,
                     progress=progress,
                     overall_task=overall_task,
@@ -605,17 +606,6 @@ async def _download_file(
             except _RetryableError as err:
                 retry_reason = err.retry_reason
                 delay = retry_reason.delay(retry_backoff)
-                # Pause the other downloads from this host even if this file is
-                # out of retries: they would otherwise run into the limit, too.
-                # Pause for as long as the server asked, not for this file's own
-                # (possibly much longer) backoff.
-                if retry_reason.throttled:
-                    cooldown.extend(
-                        url,
-                        delay
-                        if retry_reason.retry_after is None
-                        else retry_reason.retry_after,
-                    )
                 if attempt < max_retries:
                     _write_retry(
                         what=f"downloading {remote_path}",
@@ -655,6 +645,7 @@ async def _attempt_download(
     semaphore: asyncio.Semaphore,
     head_semaphore: asyncio.Semaphore,
     cooldown: _HostCooldown,
+    retry_backoff: float,
     query_str: str,
     progress: Progress,
     overall_task: TaskID,
@@ -692,11 +683,30 @@ async def _attempt_download(
     else:
         timeout = 5
 
+    def retry_error(response: niquests.Response) -> _RetryableError | None:
+        if response.status_code not in allowed_retry_codes:
+            return None
+        reason = retry_reason_for_status(response.status_code, response.headers)
+        # Pause peers before closing the response can yield to another task,
+        # even if this file is out of retries. Use our own backoff only when
+        # the server didn't specify a wait.
+        if reason.throttled:
+            cooldown.extend(
+                url, retry_backoff if reason.retry_after is None else reason.retry_after
+            )
+        return _RetryableError(retry_reason=reason)
+
     async def get(headers: dict[str, str]) -> niquests.AsyncResponse:
         # Another download may have triggered a cooldown since the last
         # request, even when this is a fallback within the same attempt.
         await cooldown.wait(url)
-        return await client.get(url, headers=headers, timeout=timeout, stream=True)
+        response = await client.get(url, headers=headers, timeout=timeout, stream=True)
+        if error := retry_error(response):
+            # A network error during cleanup must not mask the server's reply.
+            with contextlib.suppress(*allowed_retry_exceptions):
+                await response.close()
+            raise error
+        return response
 
     # Phase 1: HEAD request to get remote file hash.
     try:
@@ -705,6 +715,8 @@ async def _attempt_download(
             response = await client.head(
                 url, headers=user_agent_header, timeout=timeout
             )
+            if error := retry_error(response):
+                raise error
             if response.status_code == 403:
                 # A pre-signed S3 URL is signed for GET only, so S3 refuses a
                 # HEAD of it (gh-385). A one-byte ranged GET returns the same
@@ -716,12 +728,6 @@ async def _attempt_download(
                     # plain GET (whose body is empty anyway) is needed.
                     response = await get(user_agent_header)
                     await response.close()
-            if response.status_code in allowed_retry_codes:
-                raise _RetryableError(
-                    retry_reason=retry_reason_for_status(
-                        response.status_code, response.headers
-                    )
-                )
             if not response.ok:
                 raise _DownloadError(
                     reason=f"HEAD request failed with HTTP {response.status_code}",
@@ -842,12 +848,6 @@ async def _attempt_download(
             # staying compatible with niquests before AsyncResponse became an
             # async context manager (3.19).
             try:
-                if response.status_code in allowed_retry_codes:
-                    raise _RetryableError(
-                        retry_reason=retry_reason_for_status(
-                            response.status_code, response.headers
-                        )
-                    )
                 if not response.ok:
                     raise _DownloadError(
                         reason=f"HTTP {response.status_code} when trying to download",
