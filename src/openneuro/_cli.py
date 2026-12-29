@@ -64,6 +64,7 @@ def download_cli(
     max_retries: Annotated[
         int,
         typer.Option(
+            min=0,
             help=(
                 "How many times to retry a request that failed transiently "
                 "(timeouts, connection errors, server errors, rate limiting) "

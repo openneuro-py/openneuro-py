@@ -388,9 +388,9 @@ def test_get_json_rate_limited_honours_retry_after():
     sleep.assert_called_once_with(4.0)
 
 
-def test_get_checksums_ignores_retry_after():
-    """Optional checksums must not wait out a long rate limit (gh-312)."""
-    client = _mock_session(429, headers={"Retry-After": "120"})
+def test_get_checksums_honours_retry_after(capsys):
+    """Wait as requested, then fall back if NEMAR still rate-limits us."""
+    client = _mock_session(429, headers={"Retry-After": "30"})
     with (
         patch.object(_nemar.niquests, "Session", return_value=client),
         patch.object(_http.time, "sleep") as sleep,
@@ -404,7 +404,13 @@ def test_get_checksums_ignores_retry_after():
         )
 
     assert checksums == {}
-    sleep.assert_called_once_with(0.5)
+    sleep.assert_called_once_with(30.0)
+    assert client.get.call_count == 2
+    output = " ".join(capsys.readouterr().err.split())
+    assert "Looking up NEMAR checksums for ds004840" in output
+    assert "Rate limited (HTTP 429) while retrieving NEMAR versions" in output
+    assert "Retrying in 30s" in output
+    assert "Continuing with OpenNeuro's own verification." in output
 
 
 def test_get_json_raises_on_non_json():

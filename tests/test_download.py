@@ -1224,6 +1224,28 @@ def _make_fake_client(
     return client
 
 
+def test_negative_max_retries(tmp_path: Path):
+    """Reject negative retry counts before making any metadata requests."""
+    with patch.object(_download, "_get_download_metadata") as metadata:
+        with pytest.raises(ValueError, match="max_retries must be at least 0"):
+            download(dataset="ds000117", target_dir=tmp_path, max_retries=-1)
+    metadata.assert_not_called()
+
+
+def test_negative_max_retries_cli():
+    """The CLI should reject --max-retries < 0."""
+    from typer.testing import CliRunner
+
+    from openneuro._cli import app
+
+    with patch("openneuro._cli.download") as mock_download:
+        result = CliRunner().invoke(
+            app, ["download", "--dataset=ds000117", "--max-retries=-1"]
+        )
+    assert result.exit_code == 2
+    mock_download.assert_not_called()
+
+
 def test_max_concurrent_downloads_validation(tmp_path: Path):
     """max_concurrent_downloads must be at least 1."""
     with pytest.raises(ValueError, match="max_concurrent_downloads must be at least 1"):
@@ -1346,6 +1368,25 @@ def test_semaphore_not_leaked_on_retry(tmp_path: Path):
         f"HEAD semaphore leaked: expected value "
         f"{_download._MAX_CONCURRENT_HEAD_REQUESTS}, "
         f"got {head_semaphore._value}"
+    )
+
+
+@pytest.mark.parametrize(
+    "method, error, reason",
+    [
+        ("head", niquests.ReadTimeout(), "Request timed out"),
+        ("get", niquests.ConnectionError(), "Could not connect (DNS or network error)"),
+    ],
+)
+def test_download_network_error_reason(tmp_path, capsys, method, error, reason):
+    """Report the network error both when retrying and when giving up."""
+    client = _make_fake_client(file_content=b"hello")
+    setattr(client, method, AsyncMock(side_effect=error))
+    with pytest.raises(_download._DownloadError) as exc:
+        _run_download_file(tmp_path, client)
+    assert exc.value.reason == f"{reason} (failed after 3 retries)"
+    assert f"{reason} while downloading test.txt" in " ".join(
+        capsys.readouterr().err.split()
     )
 
 
@@ -1503,6 +1544,50 @@ def test_head_403_falls_back_to_ranged_get(
 
     assert (tmp_path / "test.txt").read_bytes() == file_content
     assert ranges == expected_ranges
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["s3-probe", "resume"])
+def test_fallback_get_respects_host_cooldown(tmp_path: Path, resume: bool):
+    """Another file can trigger a cooldown while a request is in flight."""
+    target = tmp_path / "test.txt"
+    if resume:
+        target.write_bytes(b"he")
+    body = b"hello" if resume else b""
+    client = _make_fake_client(file_content=body)
+    cooldown = _download._HostCooldown()
+    clock = 0.0
+    get_times = []
+    original_get = client.get
+
+    async def sleep(delay):
+        nonlocal clock
+        clock += delay
+
+    async def head(url, **kwargs):
+        if not resume:
+            cooldown.extend(url, 3)
+            return MagicMock(status_code=403)
+        return MagicMock(status_code=200, ok=True, headers={})
+
+    async def get(url, *, headers, **kwargs):
+        get_times.append(clock)
+        if "Range" in headers:
+            cooldown.extend(url, 5)
+            return AsyncMock(status_code=416, ok=False, headers={})
+        return await original_get(url, headers=headers, **kwargs)
+
+    client.head = head
+    client.get = get
+    with (
+        patch.object(_download.time, "monotonic", lambda: clock),
+        patch.object(_download.asyncio, "sleep", sleep),
+    ):
+        _run_download_file(
+            tmp_path, client, remote_file_size=len(body), cooldown=cooldown
+        )
+
+    assert get_times == ([0, 5] if resume else [3, 8, 8])
+    assert target.read_bytes() == body
 
 
 # -- _retrieve_and_write_to_disk with remote_file_size=None --

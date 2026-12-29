@@ -141,10 +141,9 @@ def _unicode(msg: str, *, emoji: str = " ", end: str = "…") -> str:
 
 def _write_retry(*, what: str, reason: str, retry: int, backoff: float) -> None:
     remaining = "1 retry remains" if retry == 1 else f"{retry} retries remain"
-    remaining += f", backing off {backoff:0.1f}s"
     cprint(
         _unicode(
-            f"{reason} while {what}, retrying ({remaining})",
+            f"{reason} while {what}. Retrying in {backoff:g}s ({remaining})",
             emoji="🔄",
         ),
         level=logging.WARNING,

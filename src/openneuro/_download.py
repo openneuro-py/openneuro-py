@@ -98,8 +98,8 @@ class _HostCooldown:
     download from that host holds off, rather than each one tripping the limit
     again — and burning one of its retries — before backing off on its own.
 
-    Downloads wait while holding their semaphore slot, so they resume one slot
-    at a time rather than all at once. That would also hold up other hosts, but
+    Downloads wait while holding their semaphore slot, so only as many requests
+    resume at once as the semaphore allows. This can hold up other hosts, but
     in practice a download's files all come from a single host.
     """
 
@@ -692,6 +692,12 @@ async def _attempt_download(
     else:
         timeout = 5
 
+    async def get(headers: dict[str, str]) -> niquests.AsyncResponse:
+        # Another download may have triggered a cooldown since the last
+        # request, even when this is a fallback within the same attempt.
+        await cooldown.wait(url)
+        return await client.get(url, headers=headers, timeout=timeout, stream=True)
+
     # Phase 1: HEAD request to get remote file hash.
     try:
         async with head_semaphore:
@@ -703,19 +709,12 @@ async def _attempt_download(
                 # A pre-signed S3 URL is signed for GET only, so S3 refuses a
                 # HEAD of it (gh-385). A one-byte ranged GET returns the same
                 # headers (including the `ETag`) without the body.
-                response = await client.get(
-                    url,
-                    headers={**user_agent_header, "Range": "bytes=0-0"},
-                    timeout=timeout,
-                    stream=True,
-                )
+                response = await get({**user_agent_header, "Range": "bytes=0-0"})
                 await response.close()
                 if response.status_code == 416:
                     # The range is unsatisfiable for an empty object, so a
                     # plain GET (whose body is empty anyway) is needed.
-                    response = await client.get(
-                        url, headers=user_agent_header, timeout=timeout, stream=True
-                    )
+                    response = await get(user_agent_header)
                     await response.close()
             if response.status_code in allowed_retry_codes:
                 raise _RetryableError(
@@ -731,7 +730,7 @@ async def _attempt_download(
                 )
             headers = response.headers
     except allowed_retry_exceptions as exc:
-        raise _RetryableError from exc
+        raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
 
     if (
         checksum is not None
@@ -823,10 +822,7 @@ async def _attempt_download(
     # Phase 3: GET request to download the file (re-acquires semaphore).
     try:
         async with semaphore:
-            await cooldown.wait(url)
-            response = await client.get(
-                url, headers=request_headers, timeout=timeout, stream=True
-            )
+            response = await get(request_headers)
             if "Range" in request_headers:
                 assert remote_file_size is not None
                 if _range_rejected(
@@ -840,9 +836,7 @@ async def _attempt_download(
                     # Copy: the rejected request may still reference the dict.
                     request_headers = request_headers.copy()
                     del request_headers["Range"]
-                    response = await client.get(
-                        url, headers=request_headers, timeout=timeout, stream=True
-                    )
+                    response = await get(request_headers)
             # Explicitly close (rather than "async with response") so the
             # connection is released back to the pool on every exit path, while
             # staying compatible with niquests before AsyncResponse became an
@@ -895,7 +889,7 @@ async def _attempt_download(
             finally:
                 await response.close()
     except allowed_retry_exceptions as exc:
-        raise _RetryableError from exc
+        raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
 
     # The GET completed without raising, so this file was really downloaded.
     stats.n_files += 1
@@ -1576,6 +1570,8 @@ def download(
         falling back to `"openneuro"`.
 
     """
+    if max_retries < 0:
+        raise ValueError("max_retries must be at least 0.")
     if max_concurrent_downloads < 1:
         raise ValueError("max_concurrent_downloads must be at least 1.")
     source = get_source(source)

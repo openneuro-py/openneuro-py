@@ -97,7 +97,6 @@ def _get_json(
     timeout: float,
     max_retries: int,
     retry_backoff: float,
-    honour_retry_after: bool = True,
 ) -> Any:
     """GET a JSON document from NEMAR, retrying transient failures.
 
@@ -124,7 +123,6 @@ def _get_json(
         what=what,
         max_retries=max_retries,
         retry_backoff=retry_backoff,
-        honour_retry_after=honour_retry_after,
     )
     assert response is not None  # a successful attempt always returns it
     if response.status_code == 404:
@@ -205,7 +203,6 @@ def get_metadata(
     max_retries: int,
     retry_backoff: float,
     metadata_timeout: float,
-    honour_retry_after: bool = True,
 ) -> Snapshot:
     """Retrieve the metadata needed to download `dataset_id` from NEMAR.
 
@@ -224,10 +221,6 @@ def get_metadata(
         A server's `Retry-After` can make a wait longer.
     metadata_timeout
         Per-request timeout in seconds.
-    honour_retry_after
-        Whether to wait as long as a rate-limiting server's `Retry-After` asks.
-        Pass `False` when the metadata is optional, so that it cannot hold up
-        a download for minutes.
 
     Returns
     -------
@@ -244,7 +237,6 @@ def get_metadata(
             timeout=metadata_timeout,
             max_retries=max_retries,
             retry_backoff=retry_backoff,
-            honour_retry_after=honour_retry_after,
         )
     except _NotFound:
         raise RuntimeError(_not_mirrored_message(dataset_id))
@@ -268,7 +260,6 @@ def get_metadata(
             timeout=metadata_timeout,
             max_retries=max_retries,
             retry_backoff=retry_backoff,
-            honour_retry_after=honour_retry_after,
         )
     except _NotFound:
         metadata_doc = None
@@ -308,7 +299,6 @@ def get_metadata(
             timeout=metadata_timeout,
             max_retries=max_retries,
             retry_backoff=retry_backoff,
-            honour_retry_after=honour_retry_after,
         )
     except _NotFound:
         raise RuntimeError(
@@ -385,7 +375,7 @@ def get_checksums(
         connection errors, server errors, rate limiting).
     retry_backoff
         Seconds to wait before the first retry; doubled on each subsequent one.
-        A server's `Retry-After` is ignored, as the checksums are optional.
+        A server's `Retry-After` can make a wait longer.
     metadata_timeout
         Per-request timeout in seconds.
 
@@ -395,6 +385,7 @@ def get_checksums(
     NEMAR cannot vouch for this revision.
 
     """
+    cprint(f"Looking up NEMAR checksums for {dataset_id} (revision {tag}).")
     try:
         snapshot = get_metadata(
             dataset_id=dataset_id,
@@ -402,8 +393,6 @@ def get_checksums(
             max_retries=max_retries,
             retry_backoff=retry_backoff,
             metadata_timeout=metadata_timeout,
-            # Checksums are optional; never wait out a long rate limit for them.
-            honour_retry_after=False,
         )
     except (RuntimeError, ValueError) as exc:
         reason = str(exc).splitlines()[0]

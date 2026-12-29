@@ -135,28 +135,23 @@ def retry_sync(
     what: str,
     max_retries: int,
     retry_backoff: float,
-    honour_retry_after: bool = True,
 ) -> _T:
     """Call `attempt` until it succeeds, backing off between tries.
 
     `attempt` returns its result, plus a `RetryReason` if it is worth retrying.
+    A capped `Retry-After` can extend the exponential backoff.
     Raises `RuntimeError` once all retries are spent.
-
-    Pass `honour_retry_after=False` for optional lookups, so that a long
-    `Retry-After` cannot hold up a download over something it can do without.
     """
     retries_left = max_retries
     while True:
         result, retry_reason = attempt()
         if retry_reason is None:
             return result
-        if retries_left == 0:
+        if retries_left <= 0:
             raise RuntimeError(
                 f"{retry_reason.reason} when {what}{failed_after(max_retries)}."
             )
-        delay = (
-            retry_reason.delay(retry_backoff) if honour_retry_after else retry_backoff
-        )
+        delay = retry_reason.delay(retry_backoff)
         _write_retry(
             what=what, reason=retry_reason.reason, retry=retries_left, backoff=delay
         )
