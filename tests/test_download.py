@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import hashlib
 import io
 import json
 import sys
@@ -1356,17 +1357,265 @@ def test_head_403_falls_back_to_ranged_get(
 # -- _retrieve_and_write_to_disk with remote_file_size=None --
 
 
-def _mock_response(content: bytes) -> AsyncMock:
+def _mock_response(*chunks: bytes | Exception) -> AsyncMock:
     response = AsyncMock()
 
     async def iter_content(chunk_size=-1, decode_unicode=False):
         async def gen():
-            yield content
+            for chunk in chunks:
+                if isinstance(chunk, Exception):
+                    raise chunk
+                yield chunk
 
         return gen()
 
     response.iter_content = iter_content
     return response
+
+
+@pytest.mark.parametrize(
+    ("status", "content_range", "expected_ranges"),
+    [
+        (206, "bytes 2-4/5", ["bytes=2-"]),
+        (206, "bytes 2-4/*", ["bytes=2-"]),
+        (200, None, ["bytes=2-"]),
+        (206, None, ["bytes=2-", None]),
+        (206, "invalid", ["bytes=2-", None]),
+        (206, "bytes 1-4/5", ["bytes=2-", None]),
+        (206, "bytes 3-4/5", ["bytes=2-", None]),
+        (206, "bytes 2-3/5", ["bytes=2-", None]),
+        (206, "bytes 2-4/6", ["bytes=2-", None]),
+        (416, "bytes */5", ["bytes=2-", None]),
+    ],
+)
+@pytest.mark.parametrize("verify", [True, False])
+def test_resume_range_response(
+    tmp_path, status, content_range, expected_ranges, verify
+):
+    """Append only a matching range; otherwise fall back without a retry."""
+    target = tmp_path / "test.txt"
+    target.write_bytes(b"he")
+    body = b"hello"
+    client = _make_dataset_client(
+        bodies={target.name: body}, etag=hashlib.md5(body).hexdigest()
+    )
+    file = DatasetFile(
+        filename=target.name,
+        urls=["https://example.org/test.txt"],
+        size=len(body),
+        id="test",
+    )
+    ranges = []
+    first = _mock_response(body if status == 200 else body[2:])
+    first.status_code = status
+    first.ok = status < 400
+    first.headers = {"Content-Range": content_range} if content_range else {}
+    full_get = client.get
+
+    async def get(url, *, headers, **kwargs):
+        ranges.append(headers.get("Range"))
+        if len(ranges) == 1:
+            return first
+        assert target.read_bytes() == b"he"
+        return await full_get(url, headers=headers, **kwargs)
+
+    client.get = get
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(
+            tmp_path,
+            client,
+            [file],
+            verify_hash=verify,
+            verify_size=verify,
+            max_retries=0,
+        )
+
+    assert not failures
+    assert ranges == expected_ranges
+    first.close.assert_awaited_once()
+    assert target.read_bytes() == body
+    assert stats.n_bytes == (3 if status == 206 and len(ranges) == 1 else 5)
+    assert progress.tasks[0].completed == len(body)
+
+
+@pytest.mark.parametrize("prefix", [b"", b"he"])
+def test_resume_after_head_timeout(tmp_path: Path, prefix: bytes):
+    """Count a partial file only once, even if HEAD fails before the first GET."""
+    target = tmp_path / "test.txt"
+    target.write_bytes(prefix)
+    client = _make_fake_client(file_content=b"hello", fail_head_n_times=1)
+    client.get = AsyncMock(wraps=client.get)
+    file = DatasetFile(
+        filename=target.name, urls=["https://example.org/test.txt"], size=5, id="test"
+    )
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, _ = _run_download_files(tmp_path, client, [file])
+
+    assert not failures
+    client.get.assert_awaited_once()
+    headers = client.get.await_args.kwargs["headers"]
+    assert headers.get("Range") == ("bytes=2-" if prefix else None)
+    assert target.read_bytes() == b"hello"
+    assert progress.tasks[0].completed == 5
+
+
+def test_resume_full_get_fallback_fails(tmp_path: Path):
+    """Keep the partial file intact if the full GET fallback is unusable too."""
+    target = tmp_path / "test.txt"
+    target.write_bytes(b"he")
+    client = _make_dataset_client(bodies={target.name: b"bad"})
+    response = _mock_response(b"bad")
+    response.status_code = 206
+    response.ok = True
+    response.headers = {"Content-Range": "bytes 0-2/5"}
+    client.get = AsyncMock(return_value=response)
+    file = DatasetFile(
+        filename=target.name, urls=["https://example.org/test.txt"], size=5, id="test"
+    )
+    failures, _ = _run_download_files(tmp_path, client, [file], max_retries=0)
+    assert len(failures) == 1
+    assert "Content-Range" in failures[0][1].reason
+    assert target.read_bytes() == b"he"
+    ranges = [c.kwargs["headers"].get("Range") for c in client.get.await_args_list]
+    assert ranges == ["bytes=2-", None]
+    assert response.close.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "ending",
+    [b'occurred accessing this file"}', niquests.ReadTimeout(), b""],
+    ids=["complete", "timeout", "short-eof"],
+)
+def test_resume_ignores_json_error_prefix(tmp_path: Path, ending: bytes | Exception):
+    """A short OpenNeuro error must not become the prefix of a resumed file."""
+    body = b"0123456789" * 10
+    target = tmp_path / "test.txt"
+    target.write_bytes(body[:90])
+    file = DatasetFile(
+        filename=target.name, urls=["https://example.org/test.txt"], size=100, id="test"
+    )
+    client = _make_dataset_client(bodies={target.name: body})
+    ranges = []
+
+    async def get(url, *, headers, **kwargs):
+        requested = headers.get("Range")
+        ranges.append(requested)
+        if len(ranges) == 1:
+            response = _mock_response(b'{"error": "an unknown error ', ending)
+            response.status_code = 200
+        else:
+            offset = int(requested[6:-1]) if requested else 0
+            response = _mock_response(body[offset:])
+            response.status_code = 206 if requested else 200
+            response.headers = {"Content-Range": f"bytes {offset}-99/100"}
+        response.ok = True
+        return response
+
+    client.get = get
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=True)
+
+    assert not failures
+    assert target.read_bytes() == body
+    assert ranges == ["bytes=90-", "bytes=90-"]
+    assert progress.tasks[0].completed == len(body)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+def test_json_file_without_size_verification(tmp_path: Path, restart: bool):
+    """The same checksummed file must work for both fresh and restarted GETs."""
+    body = b'{"error": 0.0123}'
+    target = tmp_path / "test.json"
+    if restart:
+        target.write_bytes(body[:5])
+    file = DatasetFile(
+        filename=target.name,
+        urls=["https://example.org/test.json"],
+        size=len(body),
+        id="test",
+    )
+    client = _make_dataset_client(
+        bodies={target.name: body}, etag=hashlib.md5(body).hexdigest()
+    )
+    failures, _ = _run_download_files(
+        tmp_path, client, [file], verify_size=False, verify_hash=True, max_retries=0
+    )
+    assert not failures
+    assert target.read_bytes() == body
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_restart_without_data_preserves_partial_file(tmp_path: Path, timeout: bool):
+    """A full response with no usable bytes must not truncate the partial file."""
+    target = tmp_path / "test.txt"
+    target.write_bytes(b"he")
+    file = DatasetFile(
+        filename=target.name, urls=["https://example.org/test.txt"], size=5, id="test"
+    )
+    client = _make_dataset_client(bodies={target.name: b"hello"})
+    response = _mock_response(b"")
+    response.status_code = 200
+    response.ok = True
+    if timeout:
+        response.iter_content = AsyncMock(side_effect=niquests.ReadTimeout())
+    client.get = AsyncMock(return_value=response)
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, _ = _run_download_files(tmp_path, client, [file], max_retries=0)
+
+    assert len(failures) == 1
+    assert target.read_bytes() == b"he"
+    assert progress.tasks[0].completed == 2
+    response.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "offset, resume_at", [(70, 0), (199, 0), (200, 200), (270, 270)]
+)
+def test_resume_after_interrupted_full_retry(
+    tmp_path: Path, offset: int, resume_at: int
+):
+    """After a rejected range, resume only once a new prefix has been written."""
+    body = b"0123456789" * 30
+    target = tmp_path / "test.txt"
+    target.write_bytes(body[:90])
+    file = DatasetFile(
+        filename=target.name,
+        urls=["https://example.org/test.txt"],
+        size=len(body),
+        id="test",
+    )
+    client = _make_dataset_client(bodies={target.name: body})
+
+    rejected = _mock_response(b"")
+    rejected.status_code = 416
+    restart = _mock_response(body[:50], body[50:offset], niquests.ReadTimeout())
+    restart.status_code = 200
+    restart.ok = True
+    remaining = _mock_response(body[resume_at:])
+    remaining.status_code = 206 if resume_at else 200
+    remaining.ok = True
+    if resume_at:
+        remaining.headers = {"Content-Range": f"bytes {resume_at}-299/300"}
+    client.get = AsyncMock(
+        side_effect=[rejected, niquests.ReadTimeout(), restart, remaining]
+    )
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(tmp_path, client, [file], max_retries=3)
+
+    ranges = [
+        call.kwargs["headers"].get("Range") for call in client.get.await_args_list
+    ]
+    final_range = f"bytes={resume_at}-" if resume_at else None
+    assert ranges == ["bytes=90-", None, None, final_range]
+    assert not failures
+    assert target.read_bytes() == body
+    assert stats.n_bytes == len(body) - resume_at
+    assert progress.tasks[0].completed == len(body)
 
 
 def test_retrieve_and_write_to_disk_none_size(tmp_path: Path):
@@ -1378,6 +1627,7 @@ def test_retrieve_and_write_to_disk_none_size(tmp_path: Path):
         asyncio.run(
             _retrieve_and_write_to_disk(
                 response=_mock_response(content),
+                resume=_download._ResumeState(),
                 outfile=outfile,
                 remote_path="test.txt",
                 mode="wb",
@@ -1469,6 +1719,48 @@ async def _serve_counting_http(
         writer.close()
 
 
+def test_resume_ignored_range_http(tmp_path: Path):
+    """A server like NEMAR serving the full body needs no second GET."""
+    body = b"hello"
+    target = tmp_path / "test.txt"
+    target.write_bytes(body[:2])
+    stats = _download._DownloadStats()
+
+    async def run():
+        counts = {"open": 0, "peak": 0}
+        server = await asyncio.start_server(
+            lambda reader, writer: _serve_counting_http(reader, writer, counts, body),
+            "127.0.0.1",
+            0,
+        )
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            file = DatasetFile(
+                filename=target.name,
+                id="test",
+                size=len(body),
+                urls=[f"http://127.0.0.1:{port}/test.txt"],
+                checksum=hashlib.sha256(body).hexdigest(),
+                checksum_algorithm="sha256",
+            )
+            return await _download._download_files(
+                target_dir=tmp_path,
+                files=[file],
+                verify_hash=True,
+                verify_size=True,
+                max_retries=0,
+                retry_backoff=0.0,
+                max_concurrent_downloads=1,
+                query_str="test",
+                stats=stats,
+                dataset_id="ds000000",
+            )
+
+    assert not asyncio.run(run())
+    assert target.read_bytes() == body
+    assert stats.n_bytes == len(body)
+
+
 def test_connections_bounded_by_pool_not_file_count(tmp_path: Path):
     """Open connections must stay bounded by the pool size, not the file count.
 
@@ -1532,6 +1824,7 @@ def test_size_mismatch_uses_remote_path(tmp_path: Path):
             asyncio.run(
                 _retrieve_and_write_to_disk(
                     response=_mock_response(b"hello"),
+                    resume=_download._ResumeState(),
                     outfile=tmp_path / "test.txt",
                     remote_path=remote_path,
                     mode="wb",
