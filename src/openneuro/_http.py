@@ -9,6 +9,7 @@ with custom CAs. No explicit SSL context is required, and the same verification
 applies across the sync and async sessions used throughout the package.
 """
 
+import contextlib
 import dataclasses
 import datetime
 import email.utils
@@ -119,6 +120,25 @@ def retry_reason_for_exception(exc: BaseException) -> RetryReason:
     else:
         reason = str(exc) or type(exc).__name__
     return RetryReason(reason=reason)
+
+
+def request_metadata(
+    send: Callable[[niquests.Session], niquests.Response],
+) -> tuple[niquests.Response | None, RetryReason | None]:
+    """Inspect streamed metadata headers before reading a possibly broken body."""
+    try:
+        # Race IPv6/IPv4 connections so a broken stack cannot stall a lookup.
+        with niquests.Session(happy_eyeballs=True) as client:
+            with contextlib.closing(send(client)) as response:
+                if response.status_code in allowed_retry_codes:
+                    return None, retry_reason_for_status(
+                        response.status_code, response.headers
+                    )
+                # Buffer before closing, while read failures are still retryable.
+                _ = response.content
+                return response, None
+    except allowed_retry_exceptions as exc:
+        return None, retry_reason_for_exception(exc)
 
 
 def failed_after(max_retries: int) -> str:

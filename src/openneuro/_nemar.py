@@ -34,10 +34,7 @@ import niquests
 from openneuro._console import cprint
 from openneuro._http import (
     RetryReason,
-    allowed_retry_codes,
-    allowed_retry_exceptions,
-    retry_reason_for_exception,
-    retry_reason_for_status,
+    request_metadata,
     retry_sync,
 )
 from openneuro._http import user_agent_header as user_agent_header
@@ -105,18 +102,11 @@ def _get_json(
     """
 
     def attempt() -> tuple[niquests.Response | None, RetryReason | None]:
-        try:
-            with niquests.Session(
-                # Race IPv6/IPv4 connections (RFC 8305) so a broken stack (e.g.,
-                # non-working IPv6) does not stall or fail the request.
-                happy_eyeballs=True,
-            ) as client:
-                response = client.get(url, timeout=timeout, headers=user_agent_header)
-        except allowed_retry_exceptions as exc:
-            return None, retry_reason_for_exception(exc)
-        if response.status_code in allowed_retry_codes:
-            return None, retry_reason_for_status(response.status_code, response.headers)
-        return response, None
+        return request_metadata(
+            lambda client: client.get(
+                url, timeout=timeout, headers=user_agent_header, stream=True
+            )
+        )
 
     response = retry_sync(
         attempt,

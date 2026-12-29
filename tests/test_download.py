@@ -6,9 +6,11 @@ import hashlib
 import io
 import json
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -581,7 +583,7 @@ def _make_dataset_client(
         async def close(self):
             pass
 
-    async def get(url, *, headers=None, timeout=None, stream=None):
+    async def get(url, *, headers=None, timeout=None, stream=None, hooks=None):
         name = _key(url)
         return _FakeStream(bodies.get(name, b""), get_status.get(name, 200))
 
@@ -1072,6 +1074,7 @@ def test_safe_query_posts_json_payload(_mock_gql_response):
         timeout=None,
         headers=_download.user_agent_header,
         cookies={},
+        stream=True,
     )
 
 
@@ -1100,6 +1103,49 @@ def test_safe_query_retries_on_retryable_status(expected: _http.RetryReason):
 
     assert result is None
     assert retry_reason == expected
+
+
+@pytest.mark.parametrize("source", ["openneuro", "nemar"])
+def test_truncated_metadata_responses(source, _no_token):
+    """Keep a truncated 429's headers and retry a truncated 200's body."""
+    from openneuro import _nemar
+
+    replies = iter([(429, True), (200, True), (200, False)])
+
+    class Handler(BaseHTTPRequestHandler):
+        """Serve the same sequence for GraphQL POSTs and NEMAR GETs."""
+
+        def do_GET(self):
+            """Truncate the first two responses."""
+            status, truncate = next(replies)
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = b'{"data": {}}'
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body)))
+            if status == 429:
+                self.send_header("Retry-After", "4")
+            self.end_headers()
+            self.wfile.write(body[:2] if truncate else body)
+
+        do_POST = do_GET
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}/"
+        kwargs = dict(what="testing", timeout=2, max_retries=2, retry_backoff=0.5)
+        try:
+            with patch.object(_http.time, "sleep") as sleep:
+                if source == "nemar":
+                    result = _nemar._get_json(url, **kwargs)
+                else:
+                    with patch.object(_download, "gql_url", url):
+                        result = _download._retry_request("query {}", **kwargs)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result == {"data": {}}
+    assert [call.args[0] for call in sleep.call_args_list] == [4.0, 1.0]
 
 
 def test_retry_request_honours_retry_after():
@@ -1184,6 +1230,7 @@ def _make_fake_client(
         if head_call_count <= fail_head_n_times:
             if fail_head_status_code is not None:
                 resp = MagicMock()
+                resp.url = url
                 resp.status_code = fail_head_status_code
                 resp.ok = fail_head_status_code < 400
                 resp.headers = fail_head_headers or {}
@@ -1212,7 +1259,7 @@ def _make_fake_client(
         async def close(self):
             pass
 
-    async def get(url, *, headers=None, timeout=None, stream=None):
+    async def get(url, *, headers=None, timeout=None, stream=None, hooks=None):
         return _FakeStream()
 
     client = AsyncMock()
@@ -1464,7 +1511,10 @@ def test_rate_limit_pauses_all_downloads_from_host(
     retry_after = 0.3
     client = _make_fake_client(file_content=b"hello")
     limited = AsyncMock(
-        status_code=429, ok=False, headers={"Retry-After": str(retry_after)}
+        url="https://example.com/file_0.txt",
+        status_code=429,
+        ok=False,
+        headers={"Retry-After": str(retry_after)},
     )
 
     # Give another file a chance to start while the 429 is being closed.
@@ -1552,7 +1602,7 @@ def test_head_403_falls_back_to_ranged_get(
     get = mock_client.get
     ranges = []
 
-    async def spy_get(url, *, headers=None, timeout=None, stream=None):
+    async def spy_get(url, *, headers=None, timeout=None, stream=None, hooks=None):
         range_ = (headers or {}).get("Range")
         ranges.append(range_)
         if range_ is not None and not file_content:
@@ -1594,7 +1644,8 @@ def test_fallback_get_respects_host_cooldown(tmp_path: Path, resume: bool):
             return MagicMock(status_code=403)
         return MagicMock(status_code=200, ok=True, headers={})
 
-    async def get(url, *, headers, **kwargs):
+    async def get(url, *, headers, hooks, **kwargs):
+        await hooks["pre_request"][0](niquests.Request("GET", url).prepare())
         get_times.append(clock)
         if "Range" in headers:
             cooldown.extend(url, 5)
@@ -1953,7 +2004,81 @@ def test_download_file_updates_stats(tmp_path: Path):
     assert (stats.n_files, stats.n_bytes) == (0, 0)
 
 
-# -- shared-client connection bounding (gh-317) --
+# -- local HTTP integration tests --
+
+
+def test_redirect_cooldown_does_not_block_other_hosts(tmp_path: Path):
+    """Direct and redirected requests must pause only at the throttled host."""
+    times = {}
+    delay = 0.5
+
+    async def run():
+        async def serve(reader, writer):
+            request = await reader.readuntil(b"\r\n\r\n")
+            method, path, _ = request.decode().split(" ", 2)
+            status, headers, body = "200 OK", "", b"hello"
+            if method == "HEAD":
+                body = b""
+            elif path.startswith("/redirect"):
+                status, body = "302 Found", b""
+                headers = f"Location: {backend}{path.removeprefix('/redirect')}\r\n"
+            elif path == "/limited":
+                status, body = "429 Too Many Requests", b""
+                headers = f"Retry-After: {delay}\r\n"
+            times[method, path] = time.monotonic()
+            writer.write(
+                f"HTTP/1.1 {status}\r\n{headers}Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n".encode()
+                + body
+            )
+            await writer.drain()
+            writer.close()
+
+        front = await asyncio.start_server(serve, "127.0.0.1", 0)
+        back = await asyncio.start_server(serve, "127.0.0.1", 0)
+        frontend = f"http://127.0.0.1:{front.sockets[0].getsockname()[1]}"
+        backend = f"http://127.0.0.1:{back.sockets[0].getsockname()[1]}"
+        cooldown = _download._HostCooldown()
+        # Only one network slot: a sleeping redirect must give it up for /other.
+        semaphore = asyncio.Semaphore(1)
+        async with front, back, niquests.AsyncSession() as client:
+            with _progress_and_task() as (progress, task):
+
+                async def fetch(url):
+                    name = url.rsplit("/", 1)[-1]
+                    await _download_file(
+                        client=client,
+                        url=url,
+                        remote_file_size=5,
+                        outfile=tmp_path / name,
+                        remote_path=name,
+                        verify_hash=False,
+                        verify_size=True,
+                        max_retries=0,
+                        retry_backoff=0.5,
+                        semaphore=semaphore,
+                        head_semaphore=semaphore,
+                        cooldown=cooldown,
+                        query_str="test",
+                        progress=progress,
+                        overall_task=task,
+                        stats=_download._DownloadStats(),
+                    )
+
+                with pytest.raises(_download._DownloadError, match="429"):
+                    await fetch(frontend + "/redirect/limited")
+                await asyncio.gather(
+                    fetch(backend + "/direct"),
+                    fetch(frontend + "/redirect/indirect"),
+                    fetch(frontend + "/other"),
+                )
+
+    asyncio.run(run())
+    start = times["GET", "/limited"]
+    assert times["HEAD", "/direct"] - start >= delay * 0.9
+    assert times["GET", "/indirect"] - start >= delay * 0.9
+    assert times["GET", "/other"] < times["GET", "/indirect"]
+    assert times["GET", "/other"] < times["HEAD", "/direct"]
 
 
 async def _serve_counting_http(

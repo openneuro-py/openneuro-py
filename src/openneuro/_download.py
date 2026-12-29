@@ -27,7 +27,14 @@ import shlex
 import string
 import threading
 import time
-from collections.abc import AsyncIterator, Coroutine, Iterable
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+)
 from difflib import get_close_matches
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, TypeVar
@@ -59,6 +66,7 @@ from openneuro._http import (
     allowed_retry_codes,
     allowed_retry_exceptions,
     failed_after,
+    request_metadata,
     retry_reason_for_exception,
     retry_reason_for_status,
     retry_sync,
@@ -98,9 +106,7 @@ class _HostCooldown:
     download from that host holds off, rather than each one tripping the limit
     again — and burning one of its retries — before backing off on its own.
 
-    Downloads wait while holding their semaphore slot, so only as many requests
-    resume at once as the semaphore allows. This can hold up other hosts, but
-    in practice a download's files all come from a single host.
+    A waiting download gives up its slot so other hosts can still make progress.
     """
 
     def __init__(self) -> None:
@@ -112,11 +118,44 @@ class _HostCooldown:
         if until > self._until.get(host, 0.0):
             self._until[host] = until
 
-    async def wait(self, url: str) -> None:
-        host = urlsplit(url).netloc
-        # Loop, as another task may extend the pause while we sleep.
-        while (remaining := self._until.get(host, 0.0) - time.monotonic()) > 0:
-            await asyncio.sleep(remaining)
+    @contextlib.asynccontextmanager
+    async def slot(
+        self, url: str, semaphore: asyncio.Semaphore
+    ) -> AsyncGenerator[
+        Callable[[niquests.PreparedRequest | niquests.Response], Awaitable[None]], None
+    ]:
+        """Reserve a slot and recheck the destination on each redirect."""
+        held = False
+
+        async def acquire(destination: str) -> None:
+            nonlocal held
+            host = urlsplit(destination).netloc
+            # A cooldown may start or be extended during either await.
+            while True:
+                remaining = self._until.get(host, 0.0) - time.monotonic()
+                if remaining > 0:
+                    if held:
+                        semaphore.release()
+                        held = False
+                    await asyncio.sleep(remaining)
+                elif not held:
+                    await semaphore.acquire()
+                    held = True
+                else:
+                    return
+
+        async def before_request(
+            request: niquests.PreparedRequest | niquests.Response,
+        ) -> None:
+            if request.url:
+                await acquire(request.url)
+
+        try:
+            await acquire(url)
+            yield before_request
+        finally:
+            if held:
+                semaphore.release()
 
 
 @dataclasses.dataclass
@@ -366,26 +405,18 @@ def _safe_query(
     """Run a GraphQL query, returning the JSON or why it is worth retrying."""
     cookies = _auth_cookies(announce=True)
 
-    try:
-        with niquests.Session(
-            # Race IPv6/IPv4 connections (RFC 8305) so a broken stack (e.g.,
-            # non-working IPv6) does not stall or fail the request.
-            happy_eyeballs=True,
-        ) as client:
-            # headers/cookies are passed per-request rather than to the Session
-            # constructor, which only gained those kwargs in niquests 3.19.
-            response = client.post(
-                gql_url,
-                json={"query": query},
-                timeout=timeout,
-                headers=user_agent_header,
-                cookies=cookies,
-            )
-    except allowed_retry_exceptions as exc:
-        return None, retry_reason_for_exception(exc)
-
-    if response.status_code in allowed_retry_codes:
-        return None, retry_reason_for_status(response.status_code, response.headers)
+    response, reason = request_metadata(
+        lambda client: client.post(
+            gql_url,
+            json={"query": query},
+            timeout=timeout,
+            headers=user_agent_header,
+            cookies=cookies,
+            stream=True,
+        )
+    )
+    if response is None:
+        return None, reason
 
     try:
         response_json = response.json()
@@ -692,15 +723,20 @@ async def _attempt_download(
         # the server didn't specify a wait.
         if reason.throttled:
             cooldown.extend(
-                url, retry_backoff if reason.retry_after is None else reason.retry_after
+                response.url or url,
+                retry_backoff if reason.retry_after is None else reason.retry_after,
             )
         return _RetryableError(retry_reason=reason)
 
     async def get(headers: dict[str, str]) -> niquests.AsyncResponse:
-        # Another download may have triggered a cooldown since the last
-        # request, even when this is a fallback within the same attempt.
-        await cooldown.wait(url)
-        response = await client.get(url, headers=headers, timeout=timeout, stream=True)
+        # Since niquests 3.18.8, pre_request also runs on automatic redirects.
+        response = await client.get(
+            url,
+            headers=headers,
+            timeout=timeout,
+            stream=True,
+            hooks={"pre_request": [before_request]},
+        )
         if error := retry_error(response):
             # A network error during cleanup must not mask the server's reply.
             with contextlib.suppress(*allowed_retry_exceptions):
@@ -710,8 +746,7 @@ async def _attempt_download(
 
     # Phase 1: HEAD request to get remote file hash.
     try:
-        async with head_semaphore:
-            await cooldown.wait(url)
+        async with cooldown.slot(url, head_semaphore) as before_request:
             response = await client.head(
                 url, headers=user_agent_header, timeout=timeout
             )
@@ -827,7 +862,7 @@ async def _attempt_download(
 
     # Phase 3: GET request to download the file (re-acquires semaphore).
     try:
-        async with semaphore:
+        async with cooldown.slot(url, semaphore) as before_request:
             response = await get(request_headers)
             if "Range" in request_headers:
                 assert remote_file_size is not None
@@ -843,10 +878,8 @@ async def _attempt_download(
                     request_headers = request_headers.copy()
                     del request_headers["Range"]
                     response = await get(request_headers)
-            # Explicitly close (rather than "async with response") so the
-            # connection is released back to the pool on every exit path, while
-            # staying compatible with niquests before AsyncResponse became an
-            # async context manager (3.19).
+            # Explicitly close for niquests < 3.19, where AsyncResponse
+            # isn't an async context manager yet.
             try:
                 if not response.ok:
                     raise _DownloadError(
