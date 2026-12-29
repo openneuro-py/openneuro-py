@@ -300,7 +300,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiofiles" },
-    { name = "niquests", specifier = ">=3.18.8" },
+    { name = "niquests", specifier = ">=3.7.2" },
     { name = "platformdirs" },
     { name = "pydantic", specifier = ">=2" },
     { name = "rich", specifier = ">=13.8" },

@@ -54,14 +54,10 @@ class RetryReason:
     """Why a request is worth retrying, as reported to the user.
 
     `retry_after` is the (capped) wait the server asked for, if any.
-    `throttled` marks responses that concern the whole host rather than just
-    this request (rate limiting, or an explicit `Retry-After`), so concurrent
-    requests to that host should back off too.
     """
 
     reason: str
     retry_after: float | None = None
-    throttled: bool = False
 
     def delay(self, backoff: float) -> float:
         """Seconds to wait: our own backoff, unless the server asked for more."""
@@ -106,7 +102,6 @@ def retry_reason_for_status(
     return RetryReason(
         reason=reason,
         retry_after=retry_after,
-        throttled=status_code == 429 or retry_after is not None,
     )
 
 
