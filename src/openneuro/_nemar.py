@@ -27,13 +27,16 @@ Three differences matter enough to be visible to callers:
 
 import json
 import re
-import time
 from typing import Any
 
 import niquests
 
-from openneuro._console import _write_retry, cprint
-from openneuro._http import allowed_retry_codes, allowed_retry_exceptions
+from openneuro._console import cprint
+from openneuro._http import (
+    RetryReason,
+    request_metadata,
+    retry_sync,
+)
 from openneuro._http import user_agent_header as user_agent_header
 from openneuro._models import ChecksumAlgorithm, DatasetFile, Snapshot
 
@@ -94,40 +97,24 @@ def _get_json(
 ) -> Any:
     """GET a JSON document from NEMAR, retrying transient failures.
 
-    Mirrors the retry behaviour of `_download._retry_request` so that a flaky
+    Shares `retry_sync` with `_download._retry_request` so that a flaky
     connection behaves the same whichever source is in use.
     """
-    response: niquests.Response | None = None
-    for retry in reversed(range(max_retries + 1)):
-        request_timed_out = False
-        try:
-            with niquests.Session(
-                # Race IPv6/IPv4 connections (RFC 8305) so a broken stack (e.g.,
-                # non-working IPv6) does not stall or fail the request.
-                happy_eyeballs=True,
-            ) as client:
-                response = client.get(url, timeout=timeout, headers=user_agent_header)
-        except allowed_retry_exceptions:
-            request_timed_out = True
-        else:
-            if response.status_code in allowed_retry_codes:
-                request_timed_out = True
 
-        if not request_timed_out:
-            break
-        if retry > 0:
-            _write_retry(
-                what=what,
-                reason="Request timed out",
-                retry=retry,
-                backoff=retry_backoff,
+    def attempt() -> tuple[niquests.Response | None, RetryReason | None]:
+        return request_metadata(
+            lambda client: client.get(
+                url, timeout=timeout, headers=user_agent_header, stream=True
             )
-            time.sleep(retry_backoff)
-            retry_backoff *= 2
-    else:
-        raise RuntimeError(f"Timeout when {what}.")
+        )
 
-    assert response is not None  # a non-timed-out iteration always sets it
+    response = retry_sync(
+        attempt,
+        what=what,
+        max_retries=max_retries,
+        retry_backoff=retry_backoff,
+    )
+    assert response is not None  # a successful attempt always returns it
     if response.status_code == 404:
         raise _NotFound(url)
     if not response.ok:
@@ -217,9 +204,11 @@ def get_metadata(
         The requested **OpenNeuro** tag (revision), or `None` for whichever
         revision NEMAR currently mirrors.
     max_retries
-        How many times to retry a timed-out metadata request.
+        How many times to retry a request that failed transiently (timeouts,
+        connection errors, server errors, rate limiting).
     retry_backoff
         Seconds to wait before the first retry; doubled on each subsequent one.
+        A server's `Retry-After` can make a wait longer.
     metadata_timeout
         Per-request timeout in seconds.
 
@@ -372,9 +361,11 @@ def get_checksums(
         NEMAR mirrors exactly this revision; a mirror that has fallen behind
         describes different bytes and is refused.
     max_retries
-        How many times to retry a timed-out metadata request.
+        How many times to retry a request that failed transiently (timeouts,
+        connection errors, server errors, rate limiting).
     retry_backoff
         Seconds to wait before the first retry; doubled on each subsequent one.
+        A server's `Retry-After` can make a wait longer.
     metadata_timeout
         Per-request timeout in seconds.
 
@@ -384,6 +375,7 @@ def get_checksums(
     NEMAR cannot vouch for this revision.
 
     """
+    cprint(f"Looking up NEMAR checksums for {dataset_id} (revision {tag}).")
     try:
         snapshot = get_metadata(
             dataset_id=dataset_id,

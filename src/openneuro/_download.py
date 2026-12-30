@@ -26,8 +26,11 @@ import re
 import shlex
 import string
 import threading
-import time
-from collections.abc import AsyncIterator, Coroutine, Iterable
+from collections.abc import (
+    AsyncIterator,
+    Coroutine,
+    Iterable,
+)
 from difflib import get_close_matches
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, TypeVar
@@ -53,7 +56,16 @@ from openneuro._config import Source, get_source, get_token, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
 from openneuro._console import unicode_ok as unicode_ok
-from openneuro._http import allowed_retry_codes, allowed_retry_exceptions
+from openneuro._http import (
+    RetryReason,
+    allowed_retry_codes,
+    allowed_retry_exceptions,
+    failed_after,
+    request_metadata,
+    retry_reason_for_exception,
+    retry_reason_for_status,
+    retry_sync,
+)
 from openneuro._http import user_agent_header as user_agent_header
 from openneuro._models import ChecksumAlgorithm, DatasetFile, Snapshot
 
@@ -67,7 +79,18 @@ _T = TypeVar("_T")
 
 
 class _RetryableError(Exception):
-    """Raised inside _attempt_download to signal the caller should retry."""
+    """Raised inside _attempt_download to signal the caller should retry.
+
+    Always carries a `retry_reason`: callers pass one for retryable HTTP
+    statuses and network errors, so the retry can honour the server's
+    `Retry-After`. Otherwise it is built from `message`.
+    """
+
+    def __init__(
+        self, message: str = "", *, retry_reason: RetryReason | None = None
+    ) -> None:
+        self.retry_reason = retry_reason or RetryReason(reason=message or "Error")
+        super().__init__(self.retry_reason.reason)
 
 
 @dataclasses.dataclass
@@ -80,6 +103,10 @@ class _ResumeState:
     """
 
     require_full_get: bool = False
+    # Remember which metadata request the server accepts across retries.
+    probe_method: Literal["head", "range", "get"] = "head"
+    # None means not yet probed; an empty string means no ETag was returned.
+    etag: str | None = None
 
 
 def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
@@ -313,36 +340,29 @@ def _auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
 
 def _safe_query(
     query: str, *, timeout: float | None = None
-) -> tuple[dict[str, Any] | None, bool]:
+) -> tuple[dict[str, Any] | None, RetryReason | None]:
+    """Run a GraphQL query, returning the JSON or why it is worth retrying."""
     cookies = _auth_cookies(announce=True)
 
-    try:
-        with niquests.Session(
-            # Race IPv6/IPv4 connections (RFC 8305) so a broken stack (e.g.,
-            # non-working IPv6) does not stall or fail the request.
-            happy_eyeballs=True,
-        ) as client:
-            # headers/cookies are passed per-request rather than to the Session
-            # constructor, which only gained those kwargs in niquests 3.19.
-            response = client.post(
-                gql_url,
-                json={"query": query},
-                timeout=timeout,
-                headers=user_agent_header,
-                cookies=cookies,
-            )
-    except allowed_retry_exceptions:
-        return None, True
-
-    if response.status_code in allowed_retry_codes:
-        return None, True
+    response, reason = request_metadata(
+        lambda client: client.post(
+            gql_url,
+            json={"query": query},
+            timeout=timeout,
+            headers=user_agent_header,
+            cookies=cookies,
+            stream=True,
+        )
+    )
+    if response is None:
+        return None, reason
 
     try:
         response_json = response.json()
     except json.JSONDecodeError:
         raise RuntimeError(f"GraphQL request failed (HTTP {response.status_code})")
 
-    return response_json, False
+    return response_json, None
 
 
 def _check_snapshot_exists(
@@ -447,9 +467,8 @@ def _get_openneuro_metadata(
 def _retry_request(
     query: str, *, what: str, timeout: float, max_retries: int, retry_backoff: float
 ) -> dict[str, Any]:
-    response_json: dict[str, Any] | None = None
-    for retry in reversed(range(max_retries + 1)):
-        response_json, request_timed_out = _safe_query(query, timeout=timeout)
+    def attempt() -> tuple[dict[str, Any] | None, RetryReason | None]:
+        response_json, retry_reason = _safe_query(query, timeout=timeout)
         # Sometimes we do get a response, but it contains a gateway timeout error
         # message (504 or 502 status code)
         if response_json is not None and "errors" in response_json:
@@ -459,20 +478,12 @@ def _retry_request(
                 or error_message.endswith("due to timeout")
                 or error_message == "fetch failed"
             ):
-                request_timed_out = True
-        if not request_timed_out:
-            break
-        if retry > 0:
-            _write_retry(
-                what=what,
-                reason="Request timed out",
-                retry=retry,
-                backoff=retry_backoff,
-            )
-            time.sleep(retry_backoff)
-            retry_backoff *= 2
-    else:
-        raise RuntimeError(f"Timeout when {what}.")
+                return None, RetryReason(reason=f"Server error ({error_message})")
+        return response_json, retry_reason
+
+    response_json = retry_sync(
+        attempt, what=what, max_retries=max_retries, retry_backoff=retry_backoff
+    )
     if response_json is None:
         raise RuntimeError(f"Error when {what}.")
     assert isinstance(response_json, dict)
@@ -560,29 +571,20 @@ async def _download_file(
                 )
                 return
             except _RetryableError as err:
-                if isinstance(err.__cause__, niquests.Timeout):
-                    reason = "Request timed out"
-                elif isinstance(err.__cause__, niquests.ConnectionError):
-                    reason = "Could not connect (DNS or network error)"
-                elif err.__cause__ is not None:
-                    reason = str(err.__cause__) or "Error"
-                else:
-                    reason = str(err) or "Error"
+                retry_reason = err.retry_reason
+                delay = retry_reason.delay(retry_backoff)
                 if attempt < max_retries:
                     _write_retry(
                         what=f"downloading {remote_path}",
-                        reason=reason,
+                        reason=retry_reason.reason,
                         retry=max_retries - attempt,
-                        backoff=retry_backoff,
+                        backoff=delay,
                     )
-                    await asyncio.sleep(retry_backoff)
+                    await asyncio.sleep(delay)
                     retry_backoff *= 2
                 else:
-                    attempts = (
-                        "1 retry" if max_retries == 1 else f"{max_retries} retries"
-                    )
                     raise _DownloadError(
-                        reason=f"{reason} (failed after {attempts})",
+                        reason=retry_reason.reason + failed_after(max_retries),
                         hint=_resolve_hint(query_str=query_str, debug_hint=debug_hint),
                         url=url,
                     ) from (err.__cause__ or err)
@@ -646,41 +648,59 @@ async def _attempt_download(
     else:
         timeout = 5
 
-    # Phase 1: HEAD request to get remote file hash.
-    try:
-        async with head_semaphore:
-            response = await client.head(
-                url, headers=user_agent_header, timeout=timeout
-            )
-            if response.status_code == 403:
-                # A pre-signed S3 URL is signed for GET only, so S3 refuses a
-                # HEAD of it (gh-385). A one-byte ranged GET returns the same
-                # headers (including the `ETag`) without the body.
-                response = await client.get(
-                    url,
-                    headers={**user_agent_header, "Range": "bytes=0-0"},
-                    timeout=timeout,
-                    stream=True,
-                )
+    def retry_error(response: niquests.Response) -> _RetryableError | None:
+        if response.status_code not in allowed_retry_codes:
+            return None
+        reason = retry_reason_for_status(response.status_code, response.headers)
+        return _RetryableError(retry_reason=reason)
+
+    async def get(headers: dict[str, str]) -> niquests.AsyncResponse:
+        response = await client.get(
+            url,
+            headers=headers,
+            timeout=timeout,
+            stream=True,
+        )
+        if error := retry_error(response):
+            # A network error during cleanup must not mask the server's reply.
+            with contextlib.suppress(*allowed_retry_exceptions):
                 await response.close()
-                if response.status_code == 416:
-                    # The range is unsatisfiable for an empty object, so a
-                    # plain GET (whose body is empty anyway) is needed.
-                    response = await client.get(
-                        url, headers=user_agent_header, timeout=timeout, stream=True
+            raise error
+        return response
+
+    # Phase 1: Probe once per file. After a rate-limited GET, repeating the
+    # probe could consume the only request allowed in the next window.
+    if resume.etag is None:
+        try:
+            async with head_semaphore:
+                if resume.probe_method == "head":
+                    response = await client.head(
+                        url, headers=user_agent_header, timeout=timeout
                     )
+                    if error := retry_error(response):
+                        raise error
+                    if response.status_code == 403:
+                        # S3 pre-signed GET URLs may reject HEAD (gh-385).
+                        resume.probe_method = "range"
+                if resume.probe_method == "range":
+                    # A one-byte GET returns the same headers, including the ETag.
+                    response = await get({**user_agent_header, "Range": "bytes=0-0"})
+                    if response.status_code == 416:
+                        # An empty object has no satisfiable byte range.
+                        resume.probe_method = "get"
                     await response.close()
-            if response.status_code in allowed_retry_codes:
-                raise _RetryableError(f"HTTP {response.status_code}")
-            if not response.ok:
-                raise _DownloadError(
-                    reason=f"HEAD request failed with HTTP {response.status_code}",
-                    hint=hint,
-                    url=url,
-                )
-            headers = response.headers
-    except allowed_retry_exceptions as exc:
-        raise _RetryableError from exc
+                if resume.probe_method == "get":
+                    response = await get(user_agent_header)
+                    await response.close()
+                if not response.ok:
+                    raise _DownloadError(
+                        reason=f"HEAD request failed with HTTP {response.status_code}",
+                        hint=hint,
+                        url=url,
+                    )
+                resume.etag = response.headers.get("etag") or ""
+        except allowed_retry_exceptions as exc:
+            raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
 
     if (
         checksum is not None
@@ -698,11 +718,8 @@ async def _attempt_download(
         # holds the MD5 for single-part uploads. Multipart uploads instead give
         # a "<hash>-<parts>" digest that is not an MD5 of the contents, so only
         # a bare 32-character hex value can be trusted here.
-        etag = headers.get("etag")
-        etag_hash = etag.strip('"') if etag is not None else None
-        remote_file_hash = (
-            etag_hash if (etag_hash is not None and len(etag_hash) == 32) else None
-        )
+        etag_hash = resume.etag.strip('"')
+        remote_file_hash = etag_hash if len(etag_hash) == 32 else None
         hash_algorithm = "md5"
 
     # Phase 2: Local file check (no semaphore held — allows other tasks
@@ -772,9 +789,7 @@ async def _attempt_download(
     # Phase 3: GET request to download the file (re-acquires semaphore).
     try:
         async with semaphore:
-            response = await client.get(
-                url, headers=request_headers, timeout=timeout, stream=True
-            )
+            response = await get(request_headers)
             if "Range" in request_headers:
                 assert remote_file_size is not None
                 if _range_rejected(
@@ -788,16 +803,10 @@ async def _attempt_download(
                     # Copy: the rejected request may still reference the dict.
                     request_headers = request_headers.copy()
                     del request_headers["Range"]
-                    response = await client.get(
-                        url, headers=request_headers, timeout=timeout, stream=True
-                    )
-            # Explicitly close (rather than "async with response") so the
-            # connection is released back to the pool on every exit path, while
-            # staying compatible with niquests before AsyncResponse became an
-            # async context manager (3.19).
+                    response = await get(request_headers)
+            # Explicitly close for niquests < 3.19, where AsyncResponse
+            # isn't an async context manager yet.
             try:
-                if response.status_code in allowed_retry_codes:
-                    raise _RetryableError(f"HTTP {response.status_code}")
                 if not response.ok:
                     raise _DownloadError(
                         reason=f"HTTP {response.status_code} when trying to download",
@@ -839,7 +848,7 @@ async def _attempt_download(
             finally:
                 await response.close()
     except allowed_retry_exceptions as exc:
-        raise _RetryableError from exc
+        raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
 
     # The GET completed without raising, so this file was really downloaded.
     stats.n_files += 1
@@ -960,6 +969,7 @@ async def _retrieve_and_write_to_disk(
         if verify_hash and remote_file_hash is not None:
             got = hash.hexdigest()
             if got != remote_file_hash:
+                resume.etag = None  # Recheck the remote hash on the next attempt.
                 raise _RetryableError(
                     f"Hash mismatch for {remote_path}: "
                     f"expected {remote_file_hash}, got {got}"
@@ -1496,7 +1506,8 @@ def download(
         Whether to check if the downloaded file size matches what the server
         announced.
     max_retries
-        Try the specified number of times to download a file before failing.
+        How many times to retry a request that failed transiently (timeouts,
+        connection errors, server errors, rate limiting) before giving up.
     max_concurrent_downloads
         The maximum number of downloads to run in parallel.
     metadata_timeout
@@ -1517,6 +1528,8 @@ def download(
         falling back to `"openneuro"`.
 
     """
+    if max_retries < 0:
+        raise ValueError("max_retries must be at least 0.")
     if max_concurrent_downloads < 1:
         raise ValueError("max_concurrent_downloads must be at least 1.")
     source = get_source(source)

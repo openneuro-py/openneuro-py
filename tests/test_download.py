@@ -6,8 +6,10 @@ import hashlib
 import io
 import json
 import sys
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -18,7 +20,7 @@ from rich.progress import Progress, TaskID
 
 import openneuro
 import openneuro._config
-from openneuro import _download
+from openneuro import _download, _http
 from openneuro._download import (
     _download_file,
     _format_size,
@@ -825,13 +827,15 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
                 if task.id == task_id and task.description == "Overall":
                     seen.append(task.completed)
 
+    # An ETag that cannot match the body, so every attempt mismatches.
+    client = _make_dataset_client(bodies={name: b"x" * 100}, etag="0" * 32)
+    client.head = AsyncMock(wraps=client.head)
     with patch.object(
         _download, "_make_progress", lambda: _RecordingProgress(disable=True)
     ):
         failures, _ = _run_download_files(
             tmp_path,
-            # An etag that cannot match the body, so every attempt mismatches.
-            _make_dataset_client(bodies={name: b"x" * 100}, etag="0" * 32),
+            client,
             files,
             verify_hash=True,
             max_retries=max_retries,
@@ -839,6 +843,7 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
 
     assert len(failures) == 1
     assert "Hash mismatch" in failures[0][1].reason
+    assert client.head.await_count == max_retries + 1  # Refresh a suspect ETag.
     assert f"{max_retries} retries" in failures[0][1].reason
     # Every attempt streams the full file, but the bar must never run past it.
     assert max(seen) == 100
@@ -1038,6 +1043,7 @@ def _mock_gql_response(request):
     params = request.param
     mock_response = MagicMock()
     mock_response.status_code = params["status_code"]
+    mock_response.headers = params.get("headers", {})
     if "json_error" in params:
         mock_response.json.side_effect = params["json_error"]
     else:
@@ -1060,31 +1066,125 @@ def _mock_gql_response(request):
 @pytest.mark.usefixtures("_no_token")
 def test_safe_query_posts_json_payload(_mock_gql_response):
     """Test that _safe_query sends a correct JSON POST to the GraphQL endpoint."""
-    result, timed_out = _download._safe_query("query { test }")
+    result, retry_reason = _download._safe_query("query { test }")
 
     assert result == {"data": {"dataset": {}}}
-    assert timed_out is False
+    assert retry_reason is None
     _mock_gql_response.post.assert_called_once_with(
         _download.gql_url,
         json={"query": "query { test }"},
         timeout=None,
         headers=_download.user_agent_header,
         cookies={},
+        stream=True,
     )
 
 
 @pytest.mark.parametrize(
-    "_mock_gql_response",
-    [{"status_code": 502}],
-    indirect=True,
+    ("_mock_gql_response", "expected"),
+    [
+        pytest.param(
+            {"status_code": 502},
+            _http.RetryReason(reason="HTTP 502"),
+            id="502",
+        ),
+        pytest.param(
+            {"status_code": 429, "headers": {"Retry-After": "7"}},
+            _http.RetryReason(reason="Rate limited (HTTP 429)", retry_after=7.0),
+            id="429",
+        ),
+    ],
+    indirect=["_mock_gql_response"],
 )
 @pytest.mark.usefixtures("_no_token", "_mock_gql_response")
-def test_safe_query_retries_on_retryable_status():
-    """Test that _safe_query returns (None, True) for retryable HTTP status codes."""
-    result, timed_out = _download._safe_query("query { test }")
+def test_safe_query_retries_on_retryable_status(expected: _http.RetryReason):
+    """_safe_query reports why a retryable HTTP status is worth retrying."""
+    result, retry_reason = _download._safe_query("query { test }")
 
     assert result is None
-    assert timed_out is True
+    assert retry_reason == expected
+
+
+@pytest.mark.parametrize("source", ["openneuro", "nemar"])
+def test_truncated_metadata_responses(source, _no_token):
+    """Keep a truncated 429's headers and retry a truncated 200's body."""
+    from openneuro import _nemar
+
+    replies = iter([(429, True), (200, True), (200, False)])
+
+    class Handler(BaseHTTPRequestHandler):
+        """Serve the same sequence for GraphQL POSTs and NEMAR GETs."""
+
+        def do_GET(self):
+            """Truncate the first two responses."""
+            status, truncate = next(replies)
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = b'{"data": {}}'
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if status == 429:
+                self.send_header("Retry-After", "4")
+            self.end_headers()
+            self.wfile.write(body[:2] if truncate else body)
+
+        do_POST = do_GET
+
+    with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}/"
+        kwargs = dict(what="testing", timeout=2, max_retries=2, retry_backoff=0.5)
+        try:
+            with patch.object(_http.time, "sleep") as sleep:
+                if source == "nemar":
+                    result = _nemar._get_json(url, **kwargs)
+                else:
+                    with patch.object(_download, "gql_url", url):
+                        result = _download._retry_request("query {}", **kwargs)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert result == {"data": {}}
+    assert [call.args[0] for call in sleep.call_args_list] == [4.0, 1.0]
+
+
+def test_retry_request_honours_retry_after():
+    """GraphQL retries wait as long as `Retry-After` asks, if that is longer."""
+    rate_limited = _http.RetryReason(reason="Rate limited (HTTP 429)", retry_after=5.0)
+    with (
+        patch.object(
+            _download,
+            "_safe_query",
+            side_effect=[(None, rate_limited), ({"data": {}}, None)],
+        ),
+        patch.object(_http.time, "sleep") as sleep,
+    ):
+        result = _download._retry_request(
+            "query {}", what="testing", timeout=1.0, max_retries=1, retry_backoff=0.5
+        )
+
+    assert result == {"data": {}}
+    sleep.assert_called_once_with(5.0)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param("3", 3.0, id="seconds"),
+        pytest.param(" 1.5 ", 1.5, id="fractional"),
+        pytest.param("-4", 0.0, id="negative"),
+        pytest.param("100000", _http.MAX_RETRY_AFTER, id="capped"),
+        pytest.param("Thu, 01 Jan 1970 00:00:30 GMT", 20.0, id="http-date"),
+        pytest.param("Thu, 01 Jan 1970 00:00:00 GMT", 0.0, id="past-date"),
+        pytest.param("soon", None, id="garbage"),
+        pytest.param("nan", None, id="nan"),
+        pytest.param(None, None, id="missing"),
+    ],
+)
+def test_parse_retry_after(value: str | None, expected: float | None):
+    """`Retry-After` accepts seconds or an HTTP-date, clamped to a sane range."""
+    assert _http.parse_retry_after(value, now=10.0) == expected
 
 
 @pytest.mark.parametrize(
@@ -1104,6 +1204,7 @@ def _make_fake_client(
     file_content: bytes,
     fail_head_n_times: int = 0,
     fail_head_status_code: int | None = None,
+    fail_head_headers: dict[str, str] | None = None,
 ):
     """Create a mock `niquests.AsyncSession` for download tests.
 
@@ -1116,6 +1217,8 @@ def _make_fake_client(
     fail_head_status_code
         If set, failing HEAD requests return this HTTP status code instead
         of raising `niquests.ReadTimeout`.
+    fail_head_headers
+        Headers of the failing HEAD responses (e.g. `Retry-After`).
 
     """
     head_call_count = 0
@@ -1128,7 +1231,7 @@ def _make_fake_client(
                 resp = MagicMock()
                 resp.status_code = fail_head_status_code
                 resp.ok = fail_head_status_code < 400
-                resp.headers = {}
+                resp.headers = fail_head_headers or {}
                 return resp
             raise niquests.ReadTimeout("simulated timeout")
         resp = MagicMock()
@@ -1164,6 +1267,28 @@ def _make_fake_client(
     # session's jar, and awaiting is not part of that API.
     client.cookies = RequestsCookieJar()
     return client
+
+
+def test_negative_max_retries(tmp_path: Path):
+    """Reject negative retry counts before making any metadata requests."""
+    with patch.object(_download, "_get_download_metadata") as metadata:
+        with pytest.raises(ValueError, match="max_retries must be at least 0"):
+            download(dataset="ds000117", target_dir=tmp_path, max_retries=-1)
+    metadata.assert_not_called()
+
+
+def test_negative_max_retries_cli():
+    """The CLI should reject --max-retries < 0."""
+    from typer.testing import CliRunner
+
+    from openneuro._cli import app
+
+    with patch("openneuro._cli.download") as mock_download:
+        result = CliRunner().invoke(
+            app, ["download", "--dataset=ds000117", "--max-retries=-1"]
+        )
+    assert result.exit_code == 2
+    mock_download.assert_not_called()
 
 
 def test_max_concurrent_downloads_validation(tmp_path: Path):
@@ -1288,6 +1413,25 @@ def test_semaphore_not_leaked_on_retry(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize(
+    "method, error, reason",
+    [
+        ("head", niquests.ReadTimeout(), "Request timed out"),
+        ("get", niquests.ConnectionError(), "Could not connect (DNS or network error)"),
+    ],
+)
+def test_download_network_error_reason(tmp_path, capsys, method, error, reason):
+    """Report the network error both when retrying and when giving up."""
+    client = _make_fake_client(file_content=b"hello")
+    setattr(client, method, AsyncMock(side_effect=error))
+    with pytest.raises(_download._DownloadError) as exc:
+        _run_download_file(tmp_path, client)
+    assert exc.value.reason == f"{reason} (failed after 3 retries)"
+    assert f"{reason} while downloading test.txt" in " ".join(
+        capsys.readouterr().err.split()
+    )
+
+
 def test_head_retryable_status_code(tmp_path: Path):
     """A retryable HEAD status code (e.g. 503) should be retried."""
     mock_client = _make_fake_client(
@@ -1299,6 +1443,87 @@ def test_head_retryable_status_code(tmp_path: Path):
     _run_download_file(tmp_path, mock_client)
 
     assert (tmp_path / "test.txt").read_bytes() == b"hello"
+
+
+def test_rate_limit_honours_retry_after(tmp_path: Path):
+    """A 429 is retried after waiting as long as its `Retry-After` asks."""
+    mock_client = _make_fake_client(
+        file_content=b"hello",
+        fail_head_n_times=1,
+        fail_head_status_code=429,
+        fail_head_headers={"Retry-After": "3"},
+    )
+    with patch.object(_download.asyncio, "sleep", AsyncMock()) as sleep:
+        _run_download_file(tmp_path, mock_client)
+
+    assert (tmp_path / "test.txt").read_bytes() == b"hello"
+    sleep.assert_awaited_once_with(3.0)
+
+
+@pytest.mark.parametrize(
+    "head_status, count_head, body, expected_calls",
+    [
+        pytest.param(200, True, b"hello", ["HEAD", "GET", "GET"], id="head"),
+        pytest.param(
+            403, False, b"hello", ["HEAD", "bytes=0-0", "GET", "GET"], id="s3-probe"
+        ),
+        pytest.param(
+            403,
+            True,
+            b"hello",
+            ["HEAD", "bytes=0-0", "bytes=0-0", "GET", "GET"],
+            id="limited-range-probe",
+        ),
+        pytest.param(
+            403,
+            False,
+            b"",
+            ["HEAD", "bytes=0-0", "GET", "GET", "GET", "GET"],
+            id="limited-empty-probe",
+        ),
+    ],
+)
+def test_rate_limited_get_reuses_probe(
+    tmp_path: Path, head_status, count_head, body, expected_calls
+):
+    """With one request per window, retry only the step that was throttled."""
+    client = _make_fake_client(file_content=body)
+    original_get = client.get
+    calls = []
+    available = True
+    clock = 0.0
+
+    async def request(url, *, headers, **kwargs):
+        nonlocal available
+        is_head = not kwargs.get("stream")
+        calls.append("HEAD" if is_head else headers.get("Range", "GET"))
+        if not is_head or count_head:
+            if not available:
+                return AsyncMock(status_code=429, url=url, headers={"Retry-After": "1"})
+            available = False
+        if is_head and head_status == 403:
+            return MagicMock(status_code=403)
+        if "Range" in headers and not body:
+            return AsyncMock(status_code=416, ok=False)
+        if is_head or "Range" in headers:
+            return AsyncMock(status_code=200, ok=True, headers={})
+        return await original_get(url, headers=headers, **kwargs)
+
+    async def wait(seconds):
+        nonlocal available, clock
+        assert seconds == 1
+        clock += seconds
+        available = True
+
+    client.head = client.get = request
+    with (
+        patch.object(_download.asyncio, "sleep", wait),
+        patch("time.monotonic", lambda: clock),
+    ):
+        _run_download_file(tmp_path, client, remote_file_size=len(body))
+
+    assert calls == expected_calls
+    assert (tmp_path / "test.txt").read_bytes() == body
 
 
 def test_head_non_retryable_status_code(tmp_path: Path):
