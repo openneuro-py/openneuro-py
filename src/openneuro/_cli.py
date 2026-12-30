@@ -26,7 +26,7 @@ def download_cli(
     include: Annotated[
         list[str] | None,
         typer.Option(
-            help="Only include the specified file or directory. "
+            help="Include a file or directory plus essential BIDS metadata. "
             "Can be passed multiple times.",
             show_default=False,
         ),
@@ -34,7 +34,8 @@ def download_cli(
     exclude: Annotated[
         list[str] | None,
         typer.Option(
-            help="Exclude the specified file or directory. "
+            help="Exclude the specified file or directory, except for essential "
+            "BIDS metadata (including scans and sessions tables). "
             "Can be passed multiple times.",
             show_default=False,
         ),

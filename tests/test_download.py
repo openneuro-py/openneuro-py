@@ -520,33 +520,100 @@ def test_download_file_count(
         )
 
 
-def test_bidsignore_always_downloaded(tmp_path: Path):
-    """`.bidsignore` is downloaded despite being a dotfile (gh-327)."""
-    names = ["dataset_description.json", ".bidsignore", "sub-01/anat/T1w.nii.gz"]
+def _selected_files(tmp_path: Path, names: set[str], **kwargs) -> set[str]:
+    """Run download against a synthetic snapshot without transferring files."""
     snapshot = Snapshot(
         id="ds000000:1.0.0",
         files=[DatasetFile(filename=n, urls=["http://x"], size=1, id=n) for n in names],
     )
 
-    async def _spy(*, files, **kwargs):
-        return None
+    with (
+        patch.object(_download, "_get_download_metadata", return_value=snapshot),
+        patch.object(_download, "_get_local_tag", return_value=None),
+        patch.object(_download, "_download_files", return_value=None) as spy,
+    ):
+        download(dataset="ds000000", target_dir=tmp_path / "out", **kwargs)
+    return {f.filename for f in spy.call_args.kwargs["files"]}
 
-    def selected(**kwargs) -> set[str]:
-        with (
-            patch.object(_download, "_get_download_metadata", return_value=snapshot),
-            patch.object(_download, "_get_local_tag", return_value=None),
-            patch.object(_download, "_download_files", side_effect=_spy) as spy,
-        ):
-            download(dataset="ds000000", target_dir=tmp_path / "out", **kwargs)
-        return {f.filename for f in spy.call_args[1]["files"]}
 
-    # Dotfiles are skipped by default, but `.bidsignore` is essential and is
-    # kept alongside the normal (non-dotfile) files.
-    assert selected() == set(names)
-    # An unrelated `include` still pulls in `.bidsignore`...
-    assert ".bidsignore" in selected(include=["sub-01"])
-    # ...as does an `exclude` pattern that would otherwise drop it.
-    assert ".bidsignore" in selected(exclude=["**/.*"])
+def test_essential_dataset_files(tmp_path: Path):
+    """Root metadata survives both filters, including hidden .bidsignore (gh-327)."""
+    essential = {
+        "dataset_description.json",
+        "participants.tsv",
+        "participants.json",
+        "samples.tsv",
+        "samples.json",
+        "CITATION.cff",
+        "CHANGES",
+        ".bidsignore",
+        "README",
+        "README.md",
+        "README.rst",
+        "README.txt",
+        "LICENSE",
+        "LICENSE.md",
+        "LICENSE.rst",
+        "LICENSE.txt",
+    }
+    data = "sub-01/anat/sub-01_T1w.nii.gz"
+    names = essential | {data, "code/LICENSE", ".hidden", "README.pdf"}
+    assert _selected_files(tmp_path, names) == names - {".hidden"}
+    assert _selected_files(tmp_path, names, include=[data]) == essential | {data}
+    assert _selected_files(tmp_path, names, exclude=["*", "**/.*"]) == essential
+
+
+def test_selected_session_metadata(tmp_path: Path):
+    """Restore only the structural metadata of the remaining session (gh-49)."""
+    run = "sub-01/ses-a/meg/sub-01_ses-a_task-rest_run-01"
+    selected = {f"{run}_meg.fif", f"{run}_channels.tsv"}
+    summaries = {
+        "sessions.json",
+        "sub-01/sub-01_sessions.tsv",
+        "sub-01/sub-01_sessions.json",
+        "scans.json",
+        "sub-01/sub-01_scans.json",
+        "sub-01/ses-a/sub-01_ses-a_scans.tsv",
+        "sub-01/ses-a/sub-01_ses-a_scans.json",
+    }
+    unrelated = {
+        "sub-01/ses-a/meg/sub-01_ses-a_task-rest_run-02_channels.tsv",
+        "sub-01/ses-a/sub-01_ses-a_task-rest_meg.json",
+        "sub-01/ses-b/meg/sub-01_ses-b_task-rest_run-01_meg.fif",
+        "sub-01/ses-b/sub-01_ses-b_scans.tsv",
+        "sub-02/sub-02_sessions.tsv",
+    }
+    actual = _selected_files(
+        tmp_path,
+        selected | summaries | unrelated,
+        include=["sub-01/ses-*/meg/*run-01*"],
+        exclude=["sub-01/ses-b", "*.json", "*_scans.tsv", "*_sessions.tsv"],
+    )
+    assert actual == selected | summaries
+
+
+def test_selected_subject_metadata(tmp_path: Path):
+    """Sessionless scans belong only to raw files in the subject directory."""
+    data = "sub-01/anat/sub-01_T1w.nii.gz"
+    summaries = {"scans.json", "sub-01/sub-01_scans.tsv", "sub-01/sub-01_scans.json"}
+    names = summaries | {
+        data,
+        f"derivatives/pipeline/{data}",
+        "sessions.json",
+        "participants.tsv",
+        "sub-02/sub-02_scans.tsv",
+    }
+    assert _selected_files(tmp_path, names, include=[data]) == summaries | {
+        data,
+        "participants.tsv",
+    }
+    assert _selected_files(tmp_path, names, include=["derivatives"]) == {
+        f"derivatives/pipeline/{data}",
+        "participants.tsv",
+    }
+    assert _selected_files(tmp_path, names, include=["participants.tsv"]) == {
+        "participants.tsv"
+    }
 
 
 def _mock_response(

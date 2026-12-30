@@ -10,6 +10,7 @@ download
     _nemar.get_metadata          (source="nemar")
   _get_local_tag
   _glob.glob_filter
+  _summary_files
   _download_files
     _download_file
       _attempt_download
@@ -1630,6 +1631,56 @@ def _run_coroutine_blocking(coroutine: Coroutine[Any, Any, _T]) -> _T:
     return result["value"]
 
 
+_ESSENTIAL_FILES = {
+    "dataset_description.json",
+    "participants.tsv",
+    "participants.json",
+    "samples.tsv",
+    "samples.json",
+    "README",
+    "README.md",
+    "README.rst",
+    "README.txt",
+    "LICENSE",
+    "LICENSE.md",
+    "LICENSE.rst",
+    "LICENSE.txt",
+    "CITATION.cff",
+    "CHANGES",
+    ".bidsignore",
+}
+
+
+def _summary_files(*, selected: set[str], available: set[str]) -> set[str]:
+    """Find scans and sessions tables and their dictionaries for a BIDS subset."""
+    # Only raw, top-level subject directories count, not e.g. derivatives/sub-01.
+    tables = set()
+    for path in selected:
+        subject, sep, rest = path.partition("/")
+        if not sep or not subject.startswith("sub-"):
+            continue
+        tables.add(f"{subject}/{subject}_sessions.tsv")
+        session, sep, _ = rest.partition("/")
+        if sep and session.startswith("ses-"):
+            tables.add(f"{subject}/{session}/{subject}_{session}_scans.tsv")
+        else:
+            tables.add(f"{subject}/{subject}_scans.tsv")
+
+    # A column dictionary can be shared across sessions or the entire dataset.
+    # Don't fetch one if the corresponding table doesn't exist.
+    summaries = tables & available
+    dictionaries = set()
+    for table in summaries:
+        dictionaries.add(table.removesuffix(".tsv") + ".json")
+        if table.endswith("_sessions.tsv"):
+            dictionaries.add("sessions.json")
+        else:
+            subject = table.partition("/")[0]
+            dictionaries.add(f"{subject}/{subject}_scans.json")
+            dictionaries.add("scans.json")
+    return summaries | (dictionaries & available)
+
+
 def download(
     *,
     dataset: str,
@@ -1664,8 +1715,8 @@ def download(
         create a subdirectory with the dataset name in the current working
         directory.
     include
-        Files and directories to download. **Only** these files and directories
-        will be retrieved. Uses glob-style matching: `*` matches any characters
+        Files and directories to download in addition to the essential metadata
+        listed under `exclude`. Uses glob-style matching: `*` matches any characters
         except `/`, `**` matches across directory boundaries, and `?`
         matches a single non-`/` character. Patterns without a `/` also
         match as directory prefixes (e.g., `'sub-01'` includes all files
@@ -1683,12 +1734,14 @@ def download(
         Files and directories to exclude from downloading.
         Uses the same glob-style matching as `include`.
 
-        > **Note:** Certain essential BIDS metadata files are always downloaded
-        > regardless of `exclude` patterns: `dataset_description.json`,
-        > `participants.tsv`, `participants.json`, `README`, `CHANGES`, and
-        > `.bidsignore`. The dot-prefixed `.bidsignore` is downloaded even
-        > though other dotfiles are skipped by default, because BIDS validators
-        > rely on it to know which files to ignore.
+        > **Note:** Filters never remove essential dataset metadata:
+        > `dataset_description.json`, participant and sample tables and their
+        > JSON dictionaries, `README` and `LICENSE` (including `.md`, `.rst` and
+        > `.txt` variants), `CITATION.cff`, `CHANGES` and `.bidsignore`.
+        > Files selected under `sub-*/` also bring along the corresponding
+        > `*_sessions.tsv` and `*_scans.tsv` tables and their JSON dictionaries,
+        > even if explicitly excluded. Recording-specific sidecars still
+        > follow the filters.
     verify_hash
         Whether to calculate and verify a hash of each downloaded file.
 
@@ -1815,19 +1868,6 @@ def download(
                     f"specify a different target directory, and try again."
                 )
 
-    essential_files = {
-        "dataset_description.json",
-        "participants.tsv",
-        "participants.json",
-        "README",
-        # BIDS allows the README to carry an extension, and NEMAR stores it as
-        # "README.md" even where OpenNeuro has a plain "README". Names that the
-        # dataset does not contain are simply ignored below.
-        "README.md",
-        "CHANGES",
-        ".bidsignore",
-    }
-
     all_files = metadata.files
     del metadata
 
@@ -1845,7 +1885,10 @@ def download(
     else:
         excluded_set = set()
 
-    keep = (included_set - excluded_set) | (essential_files & set(filenames))
+    keep = included_set - excluded_set
+    if include or exclude:
+        keep |= _summary_files(selected=keep, available=set(filenames))
+    keep |= _ESSENTIAL_FILES
     files: list[DatasetFile] = [f for f in all_files if f.filename in keep]
 
     if include:

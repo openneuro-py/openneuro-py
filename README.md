@@ -109,7 +109,22 @@ openneuro-py download --dataset=ds000246 \
                       --include=sub-0001/meg/sub-0001_coordsystem.json
 ```
 
-Note that a few essential BIDS files are **always** downloaded in addition.
+Even with `--include` or `--exclude`, downloads retain essential BIDS metadata
+when present:
+
+- At the dataset root: `dataset_description.json`, `participants.tsv`,
+  `participants.json`, `samples.tsv`, `samples.json`, `README` and `LICENSE`
+  (also with `.md`, `.rst` or `.txt` extensions), `CITATION.cff`, `CHANGES`
+  and `.bidsignore`.
+- For the subjects and sessions selected by your filters: `*_sessions.tsv`,
+  `*_scans.tsv` and their JSON dictionaries, including shared `sessions.json`
+  and `scans.json` at the dataset root.
+
+For example, selecting `sub-01/ses-01/meg` also downloads
+`sub-01/sub-01_sessions.tsv` and `sub-01/ses-01/sub-01_ses-01_scans.tsv`,
+but not the scans table for `ses-02`. Tables are downloaded unchanged, so they
+may list files you didn't select. Use your own patterns for recording sidecars
+such as `*_channels.tsv` and `*_meg.json`.
 
 ### Download or exclude multiple files
 
