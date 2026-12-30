@@ -806,6 +806,50 @@ def test_terminal_failure_reported_immediately(tmp_path: Path):
     assert not any("ok.bin" in msg for msg in said)
 
 
+@pytest.mark.parametrize(
+    ("retry_etag", "retry_body", "success"),
+    [
+        (None, b"hello", True),
+        (None, b"wrong", False),
+        ("0" * 32 + "-2", b"wrong", False),
+        (hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+    ],
+)
+def test_hash_mismatch_retry(tmp_path: Path, retry_etag, retry_body, success):
+    """A missing or multipart ETag must not undo a previous hash mismatch."""
+    target = tmp_path / "test.bin"
+    file = DatasetFile(
+        filename=target.name, urls=["https://example.org/test.bin"], size=5, id="test"
+    )
+    client = _make_dataset_client(bodies={})
+    initial_etag = hashlib.md5(b"hello").hexdigest()
+    client.head = AsyncMock(
+        side_effect=[
+            MagicMock(status_code=200, headers={"etag": f'"{etag}"'} if etag else {})
+            for etag in (initial_etag, retry_etag)
+        ]
+    )
+    responses = [_mock_response(b"wrong"), _mock_response(retry_body)]
+    for response in responses:
+        response.status_code = 200
+        response.ok = True
+    client.get = AsyncMock(side_effect=responses)
+    failures, stats = _run_download_files(
+        tmp_path, client, [file], verify_hash=True, max_retries=1
+    )
+
+    assert client.get.await_count == 2
+    assert "Range" not in client.get.await_args.kwargs["headers"]
+    if success:
+        assert not failures
+        assert target.read_bytes() == retry_body
+        assert (stats.n_files, stats.n_bytes) == (1, 5)
+    else:
+        assert len(failures) == 1
+        assert "Hash mismatch" in failures[0][1].reason
+        assert not target.exists()
+
+
 def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
     """Discarding a bad file on retry must uncount the bytes it contributed.
 
@@ -848,6 +892,8 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
     assert f"{max_retries} retries" in failures[0][1].reason
     # Every attempt streams the full file, but the bar must never run past it.
     assert max(seen) == 100
+    assert seen[-1] == 0
+    assert not (tmp_path / name).exists()
 
 
 def test_partial_download_failure(tmp_path: Path) -> None:
