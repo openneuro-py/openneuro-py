@@ -26,14 +26,19 @@ import re
 import shlex
 import string
 import threading
+import time
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
+    Awaitable,
+    Callable,
     Coroutine,
     Iterable,
 )
 from difflib import get_close_matches
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, TypeVar
+from urllib.parse import urlsplit
 
 import aiofiles
 import niquests
@@ -83,7 +88,8 @@ class _RetryableError(Exception):
 
     Always carries a `retry_reason`: callers pass one for retryable HTTP
     statuses and network errors, so the retry can honour the server's
-    `Retry-After`. Otherwise it is built from `message`.
+    `Retry-After` and pause other downloads from a throttling host. Otherwise
+    it is built from `message`.
     """
 
     def __init__(
@@ -91,6 +97,74 @@ class _RetryableError(Exception):
     ) -> None:
         self.retry_reason = retry_reason or RetryReason(reason=message or "Error")
         super().__init__(self.retry_reason.reason)
+
+
+def _cooldown_key(url: str) -> tuple[str | None, int | None]:
+    """Group requests by case-insensitive hostname and effective port."""
+    parts = urlsplit(url)
+    port = parts.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.hostname, port
+
+
+class _HostCooldown:
+    """A per-host pause shared by all concurrent downloads.
+
+    When a host rate-limits us (or asks us to wait via `Retry-After`), every
+    download from that host holds off, rather than each one tripping the limit
+    again — and burning one of its retries — before backing off on its own.
+
+    A waiting download gives up its slot so other hosts can still make progress.
+    """
+
+    def __init__(self) -> None:
+        self._until: dict[tuple[str | None, int | None], float] = {}
+
+    def extend(self, url: str, seconds: float) -> None:
+        host = _cooldown_key(url)
+        until = time.monotonic() + seconds
+        if until > self._until.get(host, 0.0):
+            self._until[host] = until
+
+    @contextlib.asynccontextmanager
+    async def slot(
+        self, url: str, semaphore: asyncio.Semaphore
+    ) -> AsyncGenerator[
+        Callable[[niquests.PreparedRequest | niquests.Response], Awaitable[None]], None
+    ]:
+        """Reserve a slot and recheck the destination on each redirect."""
+        held = False
+
+        async def acquire(destination: str) -> None:
+            nonlocal held
+            host = _cooldown_key(destination)
+            # A cooldown may start or be extended during either await.
+            while True:
+                remaining = self._until.get(host, 0.0) - time.monotonic()
+                if remaining > 0:
+                    if held:
+                        semaphore.release()
+                        held = False
+                    await asyncio.sleep(remaining)
+                elif not held:
+                    await semaphore.acquire()
+                    held = True
+                else:
+                    return
+
+        async def before_request(
+            request: niquests.PreparedRequest | niquests.Response,
+        ) -> None:
+            if request.url:
+                await acquire(request.url)
+
+        try:
+            await acquire(url)
+            yield before_request
+        finally:
+            if held:
+                semaphore.release()
 
 
 @dataclasses.dataclass
@@ -536,6 +610,7 @@ async def _download_file(
     retry_backoff: float,
     semaphore: asyncio.Semaphore,
     head_semaphore: asyncio.Semaphore,
+    cooldown: _HostCooldown,
     query_str: str,
     progress: Progress,
     overall_task: TaskID,
@@ -559,6 +634,8 @@ async def _download_file(
                     verify_size=verify_size,
                     semaphore=semaphore,
                     head_semaphore=head_semaphore,
+                    cooldown=cooldown,
+                    retry_backoff=retry_backoff,
                     query_str=query_str,
                     progress=progress,
                     overall_task=overall_task,
@@ -611,6 +688,8 @@ async def _attempt_download(
     verify_size: bool,
     semaphore: asyncio.Semaphore,
     head_semaphore: asyncio.Semaphore,
+    cooldown: _HostCooldown,
+    retry_backoff: float,
     query_str: str,
     progress: Progress,
     overall_task: TaskID,
@@ -652,14 +731,24 @@ async def _attempt_download(
         if response.status_code not in allowed_retry_codes:
             return None
         reason = retry_reason_for_status(response.status_code, response.headers)
+        # Pause peers before closing the response can yield to another task,
+        # even if this file is out of retries. Use our own backoff only when
+        # the server didn't specify a wait.
+        if reason.throttled:
+            cooldown.extend(
+                response.url or url,
+                retry_backoff if reason.retry_after is None else reason.retry_after,
+            )
         return _RetryableError(retry_reason=reason)
 
     async def get(headers: dict[str, str]) -> niquests.AsyncResponse:
+        # Since niquests 3.18.8, pre_request also runs on automatic redirects.
         response = await client.get(
             url,
             headers=headers,
             timeout=timeout,
             stream=True,
+            hooks={"pre_request": [before_request]},
         )
         if error := retry_error(response):
             # A network error during cleanup must not mask the server's reply.
@@ -672,7 +761,7 @@ async def _attempt_download(
     # probe could consume the only request allowed in the next window.
     if resume.etag is None:
         try:
-            async with head_semaphore:
+            async with cooldown.slot(url, head_semaphore) as before_request:
                 if resume.probe_method == "head":
                     response = await client.head(
                         url, headers=user_agent_header, timeout=timeout
@@ -788,7 +877,7 @@ async def _attempt_download(
 
     # Phase 3: GET request to download the file (re-acquires semaphore).
     try:
-        async with semaphore:
+        async with cooldown.slot(url, semaphore) as before_request:
             response = await get(request_headers)
             if "Range" in request_headers:
                 assert remote_file_size is not None
@@ -1086,6 +1175,7 @@ async def _download_files(
     # HEAD requests use a separate, higher-limit semaphore so they complete
     # quickly without blocking file downloads.
     head_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_HEAD_REQUESTS)
+    cooldown = _HostCooldown()
     normalized_query_str = " ".join(shlex.split(query_str, posix=False))
 
     # Collect file metadata before creating tasks so the overall progress
@@ -1155,6 +1245,7 @@ async def _download_files(
                     retry_backoff=retry_backoff,
                     semaphore=semaphore,
                     head_semaphore=head_semaphore,
+                    cooldown=cooldown,
                     query_str=normalized_query_str,
                     progress=progress,
                     overall_task=overall_task,

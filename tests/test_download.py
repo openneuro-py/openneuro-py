@@ -7,6 +7,7 @@ import io
 import json
 import sys
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -582,7 +583,7 @@ def _make_dataset_client(
         async def close(self):
             pass
 
-    async def get(url, *, headers=None, timeout=None, stream=None):
+    async def get(url, *, headers=None, timeout=None, stream=None, hooks=None):
         name = _key(url)
         return _FakeStream(bodies.get(name, b""), get_status.get(name, 200))
 
@@ -1090,7 +1091,9 @@ def test_safe_query_posts_json_payload(_mock_gql_response):
         ),
         pytest.param(
             {"status_code": 429, "headers": {"Retry-After": "7"}},
-            _http.RetryReason(reason="Rate limited (HTTP 429)", retry_after=7.0),
+            _http.RetryReason(
+                reason="Rate limited (HTTP 429)", retry_after=7.0, throttled=True
+            ),
             id="429",
         ),
     ],
@@ -1151,7 +1154,9 @@ def test_truncated_metadata_responses(source, _no_token):
 
 def test_retry_request_honours_retry_after():
     """GraphQL retries wait as long as `Retry-After` asks, if that is longer."""
-    rate_limited = _http.RetryReason(reason="Rate limited (HTTP 429)", retry_after=5.0)
+    rate_limited = _http.RetryReason(
+        reason="Rate limited (HTTP 429)", retry_after=5.0, throttled=True
+    )
     with (
         patch.object(
             _download,
@@ -1229,6 +1234,7 @@ def _make_fake_client(
         if head_call_count <= fail_head_n_times:
             if fail_head_status_code is not None:
                 resp = MagicMock()
+                resp.url = url
                 resp.status_code = fail_head_status_code
                 resp.ok = fail_head_status_code < 400
                 resp.headers = fail_head_headers or {}
@@ -1257,7 +1263,7 @@ def _make_fake_client(
         async def close(self):
             pass
 
-    async def get(url, *, headers=None, timeout=None, stream=None):
+    async def get(url, *, headers=None, timeout=None, stream=None, hooks=None):
         return _FakeStream()
 
     client = AsyncMock()
@@ -1352,6 +1358,8 @@ def _run_download_file(
     semaphore: asyncio.Semaphore | None = None,
     head_semaphore: asyncio.Semaphore | None = None,
     remote_file_size: int | None = 5,
+    retry_backoff: float = 0.0,
+    cooldown: _download._HostCooldown | None = None,
 ) -> _download._DownloadStats:
     """Run `_download_file` with a mocked client; return the download stats."""
     if semaphore is None:
@@ -1371,9 +1379,10 @@ def _run_download_file(
                 verify_hash=False,
                 verify_size=False,
                 max_retries=3,
-                retry_backoff=0.0,
+                retry_backoff=retry_backoff,
                 semaphore=semaphore,
                 head_semaphore=head_semaphore,
+                cooldown=cooldown or _download._HostCooldown(),
                 query_str="test query",
                 progress=progress,
                 overall_task=overall_task,
@@ -1453,11 +1462,126 @@ def test_rate_limit_honours_retry_after(tmp_path: Path):
         fail_head_status_code=429,
         fail_head_headers={"Retry-After": "3"},
     )
-    with patch.object(_download.asyncio, "sleep", AsyncMock()) as sleep:
+    delays: list[float] = []
+    clock = [0.0]
+
+    async def fake_sleep(delay: float) -> None:
+        delays.append(delay)
+        clock[0] += delay
+
+    with (
+        patch.object(_download.asyncio, "sleep", fake_sleep),
+        patch.object(_download.time, "monotonic", lambda: clock[0]),
+    ):
         _run_download_file(tmp_path, mock_client)
 
     assert (tmp_path / "test.txt").read_bytes() == b"hello"
-    sleep.assert_awaited_once_with(3.0)
+    assert delays == [3.0]
+
+
+@pytest.mark.parametrize("scheme, port", [("http", 80), ("https", 443)])
+def test_cooldown_key_uses_effective_port(scheme: str, port: int):
+    """Explicit default ports share a cooldown; other ports are independent."""
+    key = _download._cooldown_key(f"{scheme}://EXAMPLE.org/file")
+    assert key == _download._cooldown_key(f"{scheme}://example.org:{port}/other")
+    assert key != _download._cooldown_key(f"{scheme}://example.org:8080/file")
+
+
+def test_host_pause_follows_retry_after_not_own_backoff(tmp_path: Path):
+    """Other downloads pause as long as the server asked, not this file's backoff."""
+    mock_client = _make_fake_client(
+        file_content=b"hello",
+        fail_head_n_times=1,
+        fail_head_status_code=503,
+        fail_head_headers={"Retry-After": "1"},
+    )
+    cooldown = _download._HostCooldown()
+    pauses: list[float] = []
+
+    with (
+        patch.object(cooldown, "extend", lambda url, seconds: pauses.append(seconds)),
+        patch.object(_download.asyncio, "sleep", AsyncMock()),
+    ):
+        _run_download_file(tmp_path, mock_client, retry_backoff=10.0, cooldown=cooldown)
+
+    assert pauses == [1.0]
+
+
+@pytest.mark.parametrize("phase", ["head", "s3-probe", "get"])
+@pytest.mark.parametrize(
+    "max_retries",
+    [
+        pytest.param(1, id="retried"),
+        # The rate-limited file gives up, but must still pause the others.
+        pytest.param(0, id="out-of-retries"),
+    ],
+)
+def test_rate_limit_pauses_all_downloads_from_host(
+    tmp_path: Path, max_retries: int, phase: str
+):
+    """After a 429, no download may hit that host until `Retry-After` elapses."""
+    retry_after = 0.3
+    client = _make_fake_client(file_content=b"hello")
+    limited = AsyncMock(
+        url="https://example.com/file_0.txt",
+        status_code=429,
+        ok=False,
+        headers={"Retry-After": str(retry_after)},
+    )
+
+    # Give another file a chance to start while the 429 is being closed.
+    async def close():
+        await asyncio.sleep(0)
+        if max_retries == 0:
+            # A cleanup failure must not replace the original HTTP error.
+            raise niquests.ConnectionError()
+
+    limited.close.side_effect = close
+    head, get = client.head, client.get
+    request_times: list[float] = []
+
+    async def timed_head(url, **kwargs):
+        request_times.append(time.monotonic())
+        if len(request_times) == 1:
+            if phase == "head":
+                return limited
+            if phase == "s3-probe":
+                return MagicMock(status_code=403)
+        return await head(url, **kwargs)
+
+    async def throttled_get(url, **kwargs):
+        if phase != "head" and url == limited.url:
+            if not limited.close.await_count:
+                return limited
+            if phase == "get" or "Range" in kwargs["headers"]:
+                # Both the probe and the data GET retry without a second HEAD.
+                request_times.append(time.monotonic())
+        return await get(url, **kwargs)
+
+    client.head = timed_head
+    client.get = throttled_get
+    files = [
+        DatasetFile(
+            filename=f"file_{i}.txt",
+            urls=[f"https://example.com/file_{i}.txt"],
+            size=5,
+            id=f"id_{i}",
+        )
+        for i in range(3)
+    ]
+
+    failures, _ = _run_download_files(tmp_path, client, files, max_retries=max_retries)
+
+    assert len(failures) == (1 if max_retries == 0 else 0)
+    if failures:
+        assert failures[0][1].reason == "Rate limited (HTTP 429)"
+    if phase != "head":
+        limited.close.assert_awaited_once()
+    first, *rest = request_times
+    # The other two files, plus the rate-limited retry if there is one.
+    assert len(rest) == 2 + max_retries
+    # Allow for timer granularity, but well above a no-wait retry.
+    assert min(rest) - first >= retry_after * 0.9
 
 
 @pytest.mark.parametrize(
@@ -1560,7 +1684,7 @@ def test_head_403_falls_back_to_ranged_get(
     get = mock_client.get
     ranges = []
 
-    async def spy_get(url, *, headers=None, timeout=None, stream=None):
+    async def spy_get(url, *, headers=None, timeout=None, stream=None, hooks=None):
         range_ = (headers or {}).get("Range")
         ranges.append(range_)
         if range_ is not None and not file_content:
@@ -1577,6 +1701,51 @@ def test_head_403_falls_back_to_ranged_get(
 
     assert (tmp_path / "test.txt").read_bytes() == file_content
     assert ranges == expected_ranges
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["s3-probe", "resume"])
+def test_fallback_get_respects_host_cooldown(tmp_path: Path, resume: bool):
+    """Another file can trigger a cooldown while a request is in flight."""
+    target = tmp_path / "test.txt"
+    if resume:
+        target.write_bytes(b"he")
+    body = b"hello" if resume else b""
+    client = _make_fake_client(file_content=body)
+    cooldown = _download._HostCooldown()
+    clock = 0.0
+    get_times = []
+    original_get = client.get
+
+    async def sleep(delay):
+        nonlocal clock
+        clock += delay
+
+    async def head(url, **kwargs):
+        if not resume:
+            cooldown.extend(url, 3)
+            return MagicMock(status_code=403)
+        return MagicMock(status_code=200, ok=True, headers={})
+
+    async def get(url, *, headers, hooks, **kwargs):
+        await hooks["pre_request"][0](niquests.Request("GET", url).prepare())
+        get_times.append(clock)
+        if "Range" in headers:
+            cooldown.extend(url, 5)
+            return AsyncMock(status_code=416, ok=False, headers={})
+        return await original_get(url, headers=headers, **kwargs)
+
+    client.head = head
+    client.get = get
+    with (
+        patch.object(_download.time, "monotonic", lambda: clock),
+        patch.object(_download.asyncio, "sleep", sleep),
+    ):
+        _run_download_file(
+            tmp_path, client, remote_file_size=len(body), cooldown=cooldown
+        )
+
+    assert get_times == ([0, 5] if resume else [3, 8, 8])
+    assert target.read_bytes() == body
 
 
 # -- _retrieve_and_write_to_disk with remote_file_size=None --
@@ -1917,7 +2086,85 @@ def test_download_file_updates_stats(tmp_path: Path):
     assert (stats.n_files, stats.n_bytes) == (0, 0)
 
 
-# -- shared-client connection bounding (gh-317) --
+# -- local HTTP integration tests --
+
+
+@pytest.mark.parametrize("backend_host", ["127.0.0.1", "localhost"])
+def test_redirect_cooldown_does_not_block_other_hosts(
+    tmp_path: Path, backend_host: str
+):
+    """Direct and redirected requests must pause only at the throttled host."""
+    times = {}
+    delay = 0.5
+
+    async def run():
+        async def serve(reader, writer):
+            request = await reader.readuntil(b"\r\n\r\n")
+            method, path, _ = request.decode().split(" ", 2)
+            status, headers, body = "200 OK", "", b"hello"
+            if method == "HEAD":
+                body = b""
+            elif path.startswith("/redirect"):
+                status, body = "302 Found", b""
+                headers = f"Location: {backend}{path.removeprefix('/redirect')}\r\n"
+            elif path == "/limited":
+                status, body = "429 Too Many Requests", b""
+                headers = f"Retry-After: {delay}\r\n"
+            times[method, path] = time.monotonic()
+            writer.write(
+                f"HTTP/1.1 {status}\r\n{headers}Content-Length: {len(body)}\r\n"
+                "Connection: close\r\n\r\n".encode()
+                + body
+            )
+            await writer.drain()
+            writer.close()
+
+        front = await asyncio.start_server(serve, "127.0.0.1", 0)
+        back = await asyncio.start_server(serve, "127.0.0.1", 0)
+        frontend = f"http://127.0.0.1:{front.sockets[0].getsockname()[1]}"
+        backend = f"http://{backend_host}:{back.sockets[0].getsockname()[1]}"
+        cooldown = _download._HostCooldown()
+        # Only one network slot: a sleeping redirect must give it up for /other.
+        semaphore = asyncio.Semaphore(1)
+        async with front, back, niquests.AsyncSession() as client:
+            with _progress_and_task() as (progress, task):
+
+                async def fetch(url):
+                    name = url.rsplit("/", 1)[-1]
+                    await _download_file(
+                        client=client,
+                        url=url,
+                        remote_file_size=5,
+                        outfile=tmp_path / name,
+                        remote_path=name,
+                        verify_hash=False,
+                        verify_size=True,
+                        max_retries=0,
+                        retry_backoff=0.5,
+                        semaphore=semaphore,
+                        head_semaphore=semaphore,
+                        cooldown=cooldown,
+                        query_str="test",
+                        progress=progress,
+                        overall_task=task,
+                        stats=_download._DownloadStats(),
+                    )
+
+                with pytest.raises(_download._DownloadError, match="429"):
+                    await fetch(frontend + "/redirect/limited")
+                await asyncio.gather(
+                    # The peer may spell the redirect target differently.
+                    fetch(backend.replace("localhost", "LOCALHOST") + "/direct"),
+                    fetch(frontend + "/redirect/indirect"),
+                    fetch(frontend + "/other"),
+                )
+
+    asyncio.run(run())
+    start = times["GET", "/limited"]
+    assert times["HEAD", "/direct"] - start >= delay * 0.9
+    assert times["GET", "/indirect"] - start >= delay * 0.9
+    assert times["GET", "/other"] < times["GET", "/indirect"]
+    assert times["GET", "/other"] < times["HEAD", "/direct"]
 
 
 async def _serve_counting_http(
