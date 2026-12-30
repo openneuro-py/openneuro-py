@@ -99,6 +99,15 @@ class _RetryableError(Exception):
         super().__init__(self.retry_reason.reason)
 
 
+def _cooldown_key(url: str) -> tuple[str | None, int | None]:
+    """Group requests by case-insensitive hostname and effective port."""
+    parts = urlsplit(url)
+    port = parts.port
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.hostname, port
+
+
 class _HostCooldown:
     """A per-host pause shared by all concurrent downloads.
 
@@ -110,10 +119,10 @@ class _HostCooldown:
     """
 
     def __init__(self) -> None:
-        self._until: dict[str, float] = {}
+        self._until: dict[tuple[str | None, int | None], float] = {}
 
     def extend(self, url: str, seconds: float) -> None:
-        host = urlsplit(url).netloc
+        host = _cooldown_key(url)
         until = time.monotonic() + seconds
         if until > self._until.get(host, 0.0):
             self._until[host] = until
@@ -129,7 +138,7 @@ class _HostCooldown:
 
         async def acquire(destination: str) -> None:
             nonlocal held
-            host = urlsplit(destination).netloc
+            host = _cooldown_key(destination)
             # A cooldown may start or be extended during either await.
             while True:
                 remaining = self._until.get(host, 0.0) - time.monotonic()

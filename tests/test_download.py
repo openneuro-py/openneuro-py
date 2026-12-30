@@ -1479,6 +1479,14 @@ def test_rate_limit_honours_retry_after(tmp_path: Path):
     assert delays == [3.0]
 
 
+@pytest.mark.parametrize("scheme, port", [("http", 80), ("https", 443)])
+def test_cooldown_key_uses_effective_port(scheme: str, port: int):
+    """Explicit default ports share a cooldown; other ports are independent."""
+    key = _download._cooldown_key(f"{scheme}://EXAMPLE.org/file")
+    assert key == _download._cooldown_key(f"{scheme}://example.org:{port}/other")
+    assert key != _download._cooldown_key(f"{scheme}://example.org:8080/file")
+
+
 def test_host_pause_follows_retry_after_not_own_backoff(tmp_path: Path):
     """Other downloads pause as long as the server asked, not this file's backoff."""
     mock_client = _make_fake_client(
@@ -2081,7 +2089,10 @@ def test_download_file_updates_stats(tmp_path: Path):
 # -- local HTTP integration tests --
 
 
-def test_redirect_cooldown_does_not_block_other_hosts(tmp_path: Path):
+@pytest.mark.parametrize("backend_host", ["127.0.0.1", "localhost"])
+def test_redirect_cooldown_does_not_block_other_hosts(
+    tmp_path: Path, backend_host: str
+):
     """Direct and redirected requests must pause only at the throttled host."""
     times = {}
     delay = 0.5
@@ -2111,7 +2122,7 @@ def test_redirect_cooldown_does_not_block_other_hosts(tmp_path: Path):
         front = await asyncio.start_server(serve, "127.0.0.1", 0)
         back = await asyncio.start_server(serve, "127.0.0.1", 0)
         frontend = f"http://127.0.0.1:{front.sockets[0].getsockname()[1]}"
-        backend = f"http://127.0.0.1:{back.sockets[0].getsockname()[1]}"
+        backend = f"http://{backend_host}:{back.sockets[0].getsockname()[1]}"
         cooldown = _download._HostCooldown()
         # Only one network slot: a sleeping redirect must give it up for /other.
         semaphore = asyncio.Semaphore(1)
@@ -2142,7 +2153,8 @@ def test_redirect_cooldown_does_not_block_other_hosts(tmp_path: Path):
                 with pytest.raises(_download._DownloadError, match="429"):
                     await fetch(frontend + "/redirect/limited")
                 await asyncio.gather(
-                    fetch(backend + "/direct"),
+                    # The peer may spell the redirect target differently.
+                    fetch(backend.replace("localhost", "LOCALHOST") + "/direct"),
                     fetch(frontend + "/redirect/indirect"),
                     fetch(frontend + "/other"),
                 )
