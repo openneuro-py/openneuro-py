@@ -266,12 +266,24 @@ uv sync --locked
 # Optional: Install pre-commit hooks
 uv run lefthook install
 
-# Run tests
-uv run pytest
-
 # Run the CLI during development
 uv run openneuro-py --help
 ```
+
+### Running tests
+
+`uv run pytest` runs the full suite. Use the `network` marker to select tests
+that contact external services such as OpenNeuro and NEMAR:
+
+```shell
+# Run offline tests, including mocks and local HTTP servers
+uv run pytest -m "not network"
+
+# Run only tests that contact external services
+uv run pytest -m network
+```
+
+The restricted dataset test skips unless `OPENNEURO_TEST_TOKEN` is set.
 
 ### Building
 

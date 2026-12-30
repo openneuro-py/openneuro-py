@@ -44,6 +44,7 @@ exclude_on = "*.fif"  # save GBs of downloads
 invalid_tag = "abcdefg"
 
 
+@pytest.mark.network
 @pytest.mark.parametrize(
     ("dataset_id", "tag", "include", "exclude"),
     [
@@ -70,6 +71,7 @@ def test_download(tmp_path: Path, dataset_id, tag, include, exclude):
     )
 
 
+@pytest.mark.network
 def test_download_invalid_tag(
     tmp_path: Path, dataset_id=dataset_id_on, invalid_tag=invalid_tag
 ):
@@ -78,6 +80,7 @@ def test_download_invalid_tag(
         download(dataset=dataset_id, tag=invalid_tag, target_dir=tmp_path)
 
 
+@pytest.mark.network
 @pytest.mark.flaky(reruns=5, reruns_delay=5)
 def test_resume_download(tmp_path: Path):
     """Test resuming of a dataset download."""
@@ -120,12 +123,14 @@ def test_resume_download(tmp_path: Path):
     download(dataset=dataset, tag=tag, target_dir=tmp_path, include=include)
 
 
+@pytest.mark.network
 def test_ds000248(tmp_path: Path):
     """Test a dataset for that we ship default excludes."""
     dataset = "ds000248"
     download(dataset=dataset, include=["participants.tsv"], target_dir=tmp_path)
 
 
+@pytest.mark.network
 def test_doi_handling(tmp_path: Path):
     """Test that we can handle DOIs that start with 'doi:`."""
     dataset = "ds000248"
@@ -151,6 +156,7 @@ def test_doi_handling(tmp_path: Path):
     download(dataset=dataset, include=["participants.tsv"], target_dir=tmp_path)
 
 
+@pytest.mark.network
 def test_restricted_dataset(tmp_path: Path, openneuro_token: str):
     """Test downloading a restricted dataset."""
     with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
@@ -2834,6 +2840,7 @@ def test_run_coroutine_blocking(loop_already_running: bool):
 # -- NEMAR mirror (gh: source= support) --
 
 
+@pytest.mark.network
 @pytest.mark.flaky(reruns=3, reruns_delay=5)
 def test_download_from_nemar(tmp_path: Path):
     """Download from NEMAR, and confirm it matches what OpenNeuro serves.
@@ -2880,6 +2887,7 @@ def test_download_from_nemar(tmp_path: Path):
     ) == _download._get_local_tag(dataset_id=dataset, dataset_dir=openneuro_dir)
 
 
+@pytest.mark.network
 @pytest.mark.flaky(reruns=3, reruns_delay=5)
 def test_download_from_nemar_verifies_checksums(tmp_path: Path):
     """A corrupted file is detected by its checksum and re-downloaded.

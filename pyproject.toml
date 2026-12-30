@@ -54,6 +54,7 @@ packages = ["src/openneuro"]
 
 [tool.pytest]
 addopts = ["--durations=10", "--tb=short", "-ra", "-vv"]
+markers = ["network: contacts external services such as OpenNeuro or NEMAR"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "D", "I", "UP"]
