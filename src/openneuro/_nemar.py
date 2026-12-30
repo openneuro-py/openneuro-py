@@ -1,9 +1,8 @@
 """Support for downloading OpenNeuro datasets from the NEMAR mirror.
 
 NEMAR (<https://nemar.org>) is a partner archive at UC San Diego that mirrors
-every publicly released EEG, MEG, and iEEG dataset from OpenNeuro. The bytes it
-serves are the same bytes OpenNeuro serves; only the way they are addressed
-differs, so this module's job is to translate NEMAR's data API into the same
+every publicly released EEG, MEG, and iEEG dataset from OpenNeuro. Some dataset
+metadata differs. This module translates NEMAR's data API into the same
 `Snapshot` that `_download._get_download_metadata` builds from OpenNeuro's
 GraphQL API. Everything downstream — globbing, resuming, hashing, retrying —
 is shared.
@@ -20,9 +19,8 @@ Three differences matter enough to be visible to callers:
    resolved through the `IsDerivedFrom` DOI that NEMAR records in its
    dataset-level metadata. NEMAR keeps only the snapshot it last mirrored, so
    older OpenNeuro revisions are simply unavailable here.
-3. **Checksums.** Unlike OpenNeuro, NEMAR publishes a per-file checksum in its
-   manifest, which `_download` verifies directly instead of falling back to
-   guessing an MD5 out of the S3 `ETag`.
+3. **Checksums.** NEMAR provides explicit digests and algorithms in its
+   manifest instead of encoding them in snapshot file IDs.
 """
 
 import json
@@ -38,7 +36,7 @@ from openneuro._http import (
     retry_sync,
 )
 from openneuro._http import user_agent_header as user_agent_header
-from openneuro._models import ChecksumAlgorithm, DatasetFile, Snapshot
+from openneuro._models import Checksum, DatasetFile, Snapshot
 
 #: Canonical host for NEMAR's data API. `api.nemar.org/data/` is an alias.
 NEMAR_DATA_URL = "https://data.nemar.org"
@@ -337,20 +335,11 @@ def get_checksums(
     max_retries: int,
     retry_backoff: float,
     metadata_timeout: float,
-) -> dict[str, tuple[str, ChecksumAlgorithm]]:
+) -> dict[str, Checksum]:
     """Fetch NEMAR's checksums for verifying an *OpenNeuro* download.
 
-    OpenNeuro publishes no checksums of its own; `_download` falls back to the
-    S3 `ETag`, which is an MD5 only for single-part uploads. Multipart uploads
-    return a `"<hash>-<parts>"` digest instead, so the very largest files —
-    the ones most likely to arrive truncated — currently go unverified. Because
-    NEMAR mirrors OpenNeuro byte-for-byte, its manifest can supply the missing
-    checksums.
-
-    This is a best-effort enhancement layered on top of an OpenNeuro download,
-    so every failure path degrades to the normal `ETag` behaviour rather than
-    raising: NEMAR being unreachable must not break a download that OpenNeuro
-    is happily serving.
+    The manifest fills gaps by default and takes precedence when requested.
+    If the mirror is unavailable, keep source-only verification.
 
     Parameters
     ----------
@@ -401,10 +390,13 @@ def get_checksums(
         )
         return {}
 
-    return {
+    checksums = {
         f.filename: (f.checksum, f.checksum_algorithm)
         for f in snapshot.files
         if f.checksum is not None
         and f.checksum_algorithm is not None
         and f.filename not in _REWRITTEN_BY_NEMAR
     }
+    if not checksums:
+        cprint("No applicable NEMAR checksums. Continuing with OpenNeuro verification.")
+    return checksums

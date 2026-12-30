@@ -72,7 +72,7 @@ from openneuro._http import (
     retry_sync,
 )
 from openneuro._http import user_agent_header as user_agent_header
-from openneuro._models import ChecksumAlgorithm, DatasetFile, Snapshot
+from openneuro._models import Checksum, ChecksumAlgorithm, DatasetFile, Snapshot
 
 
 def login() -> None:
@@ -235,8 +235,6 @@ class _FileInfo:
     size: int | None
     outfile: Path
     remote_path: str
-    # Announced up-front by NEMAR's manifest; `None` for OpenNeuro, where the
-    # only available hash is whatever the S3 `ETag` happens to hold.
     checksum: str | None = None
     checksum_algorithm: ChecksumAlgorithm | None = None
 
@@ -251,7 +249,7 @@ def _make_hasher(algorithm: ChecksumAlgorithm, *, size: int | None) -> "hashlib.
 
     `"git"` is a git *blob* hash: SHA-1 over ``b"blob <size>\0"`` followed by
     the contents, so the total size must be known before the first byte is fed
-    in. NEMAR's manifest always announces it.
+    in.
     """
     if algorithm == "md5":
         return hashlib.md5()
@@ -279,6 +277,7 @@ class _DownloadStats:
 
 
 _MAX_CONCURRENT_HEAD_REQUESTS = 50
+_MAX_CONCURRENT_FILE_VERIFICATIONS = 4
 
 # GraphQL endpoint and queries.
 
@@ -296,6 +295,8 @@ dataset_query_template = string.Template(
                     filename
                     urls
                     size
+                    annexed
+                    directory
                     id
                 }
             }
@@ -325,6 +326,8 @@ snapshot_query_template = string.Template(
                 filename
                 urls
                 size
+                annexed
+                directory
                 id
             }
         }
@@ -381,10 +384,7 @@ _NEMAR_DOI_RE = re.compile(r"^10\.82901/nemar\.on(?P<number>\d+)(?:\.v.+)?$")
 #: S3 in multiple parts, making its `ETag` a digest-of-digests rather than an
 #: MD5 of the contents — and so useless for verification.
 #:
-#: This is only a *trigger* for asking NEMAR for checksums, never the decision
-#: about which checksum to use: that is made per file, from the `ETag` actually
-#: returned. A wrong guess therefore costs at most one needless request, or
-#: falls back to today's behaviour; it can never mis-verify a file.
+#: Only triggers a NEMAR lookup for files without a usable snapshot checksum.
 #:
 #: 1 GiB matches OpenNeuro's observed part size: across ds000117, ds000246,
 #: ds002578, ds004317, and ds005398, the largest single-part file was 929.6 MB
@@ -494,6 +494,42 @@ def _get_download_metadata(
     )
 
 
+def _openneuro_checksum(file: DatasetFile, metadata: dict[str, Any]) -> Checksum | None:
+    """Interpret OpenNeuro's snapshot ID, not arbitrary DatasetFile IDs."""
+    if metadata.get("directory") is not False or metadata.get("symlink"):
+        return None
+    annexed = metadata.get("annexed")
+    if annexed is True:
+        match = re.fullmatch(
+            r"(MD5|SHA256)(E?)-s(0|[1-9][0-9]*)--([0-9a-fA-F]+)"
+            r"((?:\.[a-zA-Z0-9_+-]+)*)",
+            file.id,
+        )
+        if not match:
+            return None
+        backend, extended, size, digest, suffix = match.groups()
+        if suffix and not extended:
+            return None
+        if file.size is not None and size != str(file.size):
+            return None
+        if backend == "MD5" and len(digest) == 32:
+            return digest.lower(), "md5"
+        if backend == "SHA256" and len(digest) == 64:
+            return digest.lower(), "sha256"
+    elif annexed is False and file.size is not None and file.size >= 0:
+        # OpenNeuro reports ordinary symlinks with the link blob's OID but
+        # size zero. GraphQL exposes no symlink flag, so only accept the
+        # canonical empty blob at that size.
+        empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        if file.size == 0:
+            return (file.id, "git") if file.id == empty_blob else None
+        if file.id in (empty_blob, "0" * 40):
+            return None
+        if re.fullmatch(r"[0-9a-f]{40}", file.id):
+            return file.id, "git"
+    return None
+
+
 def _get_openneuro_metadata(
     *,
     dataset_id: str,
@@ -526,7 +562,7 @@ def _get_openneuro_metadata(
     else:
         raw = response_json["data"]["snapshot"]
     try:
-        return Snapshot.model_validate(raw)
+        snapshot = Snapshot.model_validate(raw)
     except ValidationError as e:
         sanitized_details = json.dumps(
             e.errors(include_input=False), indent=2, default=str
@@ -537,6 +573,11 @@ def _get_openneuro_metadata(
             "https://github.com/openneuro-py/openneuro-py/issues\n\n"
             f"Validation details: {sanitized_details}"
         ) from e
+
+    for file, metadata in zip(snapshot.files, raw["files"], strict=True):
+        if checksum := _openneuro_checksum(file, metadata):
+            file.checksum, file.checksum_algorithm = checksum
+    return snapshot
 
 
 def _retry_request(
@@ -611,6 +652,7 @@ async def _download_file(
     retry_backoff: float,
     semaphore: asyncio.Semaphore,
     head_semaphore: asyncio.Semaphore,
+    verification_semaphore: asyncio.Semaphore,
     cooldown: _HostCooldown,
     query_str: str,
     progress: Progress,
@@ -635,6 +677,7 @@ async def _download_file(
                     verify_size=verify_size,
                     semaphore=semaphore,
                     head_semaphore=head_semaphore,
+                    verification_semaphore=verification_semaphore,
                     cooldown=cooldown,
                     retry_backoff=retry_backoff,
                     query_str=query_str,
@@ -689,6 +732,7 @@ async def _attempt_download(
     verify_size: bool,
     semaphore: asyncio.Semaphore,
     head_semaphore: asyncio.Semaphore,
+    verification_semaphore: asyncio.Semaphore,
     cooldown: _HostCooldown,
     retry_backoff: float,
     query_str: str,
@@ -802,20 +846,17 @@ async def _attempt_download(
         checksum is not None
         and checksum_algorithm is not None
         # A git blob hash is defined over a length prefix, so without the size
-        # it cannot be computed; skip verification rather than fail the file.
+        # it cannot be computed; fall back to the ETag instead.
         and not (checksum_algorithm == "git" and remote_file_size is None)
     ):
-        # NEMAR announces the checksum (and which algorithm produced it) in its
-        # manifest, so there is nothing to infer.
         remote_file_hash: str | None = checksum
         hash_algorithm: ChecksumAlgorithm = checksum_algorithm
     else:
-        # OpenNeuro publishes no checksum, so fall back to the S3 ETag.
+        # No usable snapshot or manifest checksum: try a single-part S3 ETag.
         remote_file_hash = resume.etag_md5
         hash_algorithm = "md5"
 
-    # Phase 2: Local file check (no semaphore held — allows other tasks
-    # to use network slots while we do local I/O).
+    # Phase 2: Bound open files without occupying network slots during local I/O.
     request_headers: dict[str, str] = user_agent_header.copy()
     request_headers["Accept-Encoding"] = ""  # Disable compression
 
@@ -825,21 +866,15 @@ async def _attempt_download(
         and remote_file_size is not None
         and local_file_size == remote_file_size
     ):
-        hash_ = _make_hasher(hash_algorithm, size=remote_file_size)
-
+        mismatch = False
         if verify_hash and remote_file_hash is not None:
-            async with aiofiles.open(outfile, "rb") as f:
-                while True:
-                    data = await f.read(65536)
-                    if not data:
-                        break
+            hash_ = _make_hasher(hash_algorithm, size=remote_file_size)
+            async with verification_semaphore, aiofiles.open(outfile, "rb") as f:
+                while data := await f.read(65536):
                     hash_.update(data)
+            mismatch = hash_.hexdigest() != remote_file_hash
 
-        if (
-            verify_hash
-            and remote_file_hash is not None
-            and hash_.hexdigest() != remote_file_hash
-        ):
+        if mismatch:
             desc = f"Re-downloading {outfile.name}: file hash mismatch."
             # On a retry these bytes were streamed (and counted) by an earlier
             # attempt of this run, so discarding them must uncount them too.
@@ -1004,12 +1039,16 @@ async def _retrieve_and_write_to_disk(
     hash_algorithm: ChecksumAlgorithm = "md5",
 ) -> int:
     """Stream the response to disk, returning the number of bytes downloaded."""
-    hash = _make_hasher(hash_algorithm, size=remote_file_size)
+    hash = (
+        _make_hasher(hash_algorithm, size=remote_file_size)
+        if verify_hash and remote_file_hash is not None
+        else None
+    )
 
     # If we're resuming a download, ensure the already-downloaded
     # parts of the file are fed into the hash function before
     # we continue.
-    if verify_hash and mode == "ab":
+    if hash is not None and mode == "ab":
         async with aiofiles.open(outfile, "rb") as f:
             while True:
                 data = await f.read(65536)
@@ -1033,7 +1072,7 @@ async def _retrieve_and_write_to_disk(
             resume.require_full_get = False
             progress.update(overall_task, advance=len(prefix) - local_file_size)
             local_file_size = len(prefix)
-            if verify_hash:
+            if hash is not None:
                 hash.update(prefix)
         # A transient per-file task that is removed once the file is done, so
         # completed downloads leave no leftover bars behind (gh-323).
@@ -1053,43 +1092,51 @@ async def _retrieve_and_write_to_disk(
                 progress.update(file_task, advance=len(chunk))
                 progress.update(overall_task, advance=len(chunk))
                 downloaded += len(chunk)
-                if verify_hash:
+                if hash is not None:
                     hash.update(chunk)
         finally:
             progress.remove_task(file_task)
 
-    if verify_hash and remote_file_hash is not None:
-        got = hash.hexdigest()
-        if got != remote_file_hash:
-            # Discard rejected bytes even on the last attempt. Otherwise a
-            # later run without a checksum could accept them by size alone.
-            resume.probe_complete = False
-            progress.update(overall_task, advance=-outfile.stat().st_size)
-            outfile.unlink()
-            raise _RetryableError(
-                f"Hash mismatch for {remote_path}: "
-                f"expected {remote_file_hash}, got {got}"
-            )
+    got = hash.hexdigest() if hash is not None else None
+    if not verify_size and (got is None or got == remote_file_hash):
+        return downloaded
 
     # Closing the file above also flushed its contents.
-    if verify_size:
-        local_file_size = outfile.stat().st_size
-        if remote_file_size is not None and local_file_size != remote_file_size:
-            raise _RetryableError(
-                f"Size mismatch for {remote_path}: expected "
-                f"{remote_file_size} bytes, but downloaded "
-                f"{local_file_size} bytes"
-            )
-
-    if not restarting and verify_size and local_file_size < _JSON_ERROR_LIMIT:
+    local_file_size = outfile.stat().st_size
+    if not restarting and local_file_size < _JSON_ERROR_LIMIT:
+        # Never resume from a JSON error, even if it looks like a short file.
         try:
-            _check_json_error(outfile.read_bytes(), remote_path)
-        except OSError:
-            pass
+            with contextlib.suppress(OSError):
+                _check_json_error(outfile.read_bytes(), remote_path)
         except _RetryableError:
             progress.update(overall_task, advance=-local_file_size)
             outfile.unlink()
             raise
+
+    if (
+        verify_size
+        and remote_file_size is not None
+        and local_file_size != remote_file_size
+    ):
+        # A short file can be resumed. Its prefix cannot match a full-file hash.
+        if local_file_size > remote_file_size:
+            progress.update(overall_task, advance=-local_file_size)
+            outfile.unlink()
+        raise _RetryableError(
+            f"Size mismatch for {remote_path}: expected "
+            f"{remote_file_size} bytes, but downloaded "
+            f"{local_file_size} bytes"
+        )
+
+    if got is not None and got != remote_file_hash:
+        # Discard rejected bytes even on the last attempt. Otherwise a
+        # later run without a checksum could accept them by size alone.
+        resume.probe_complete = False
+        progress.update(overall_task, advance=-local_file_size)
+        outfile.unlink()
+        raise _RetryableError(
+            f"Hash mismatch for {remote_path}: expected {remote_file_hash}, got {got}"
+        )
 
     return downloaded
 
@@ -1181,6 +1228,7 @@ async def _download_files(
     # HEAD requests use a separate, higher-limit semaphore so they complete
     # quickly without blocking file downloads.
     head_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_HEAD_REQUESTS)
+    verification_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_FILE_VERIFICATIONS)
     cooldown = _HostCooldown()
     normalized_query_str = " ".join(shlex.split(query_str, posix=False))
 
@@ -1251,6 +1299,7 @@ async def _download_files(
                     retry_backoff=retry_backoff,
                     semaphore=semaphore,
                     head_semaphore=head_semaphore,
+                    verification_semaphore=verification_semaphore,
                     cooldown=cooldown,
                     query_str=normalized_query_str,
                     progress=progress,
@@ -1312,8 +1361,12 @@ def _apply_nemar_checksums(
     max_retries: int,
     retry_backoff: float,
     metadata_timeout: float,
+    prefer_nemar: bool = False,
 ) -> list[DatasetFile]:
     """Attach NEMAR's checksums to OpenNeuro files, where they apply.
+
+    Fill gaps by default. Only an explicit request selects NEMAR's checksum
+    in preference to a usable snapshot checksum.
 
     Returns the list unchanged when NEMAR cannot vouch for this revision, so a
     download never fails merely because the mirror was unavailable.
@@ -1329,26 +1382,31 @@ def _apply_nemar_checksums(
         return files
 
     updated: list[DatasetFile] = []
+    n = 0
     for file in files:
         entry = checksums.get(file.filename)
-        if entry is None:
+        if entry is None or (file.checksum is not None and not prefer_nemar):
             updated.append(file)
             continue
         checksum, algorithm = entry
+        if (
+            (algorithm == "git" and file.size is None)
+            or len(checksum) != {"md5": 32, "sha256": 64, "git": 40}[algorithm]
+            or not re.fullmatch(r"[0-9a-fA-F]+", checksum)
+        ):
+            updated.append(file)
+            continue
+        n += 1
         updated.append(
             file.model_copy(
-                update={"checksum": checksum, "checksum_algorithm": algorithm}
+                update={"checksum": checksum.lower(), "checksum_algorithm": algorithm}
             )
         )
 
-    n = sum(f.checksum is not None for f in updated)
-    cprint(
-        _unicode(
-            f"Verifying {n} of {len(updated)} files against NEMAR's checksums",
-            emoji="🔎",
-            end="",
-        )
-    )
+    msg = f"Using NEMAR checksums for {n} of {len(files)} files."
+    if prefer_nemar and n < len(files):
+        msg += " Falling back to OpenNeuro verification for the rest."
+    cprint(_unicode(msg, emoji="🔎", end=""))
     return updated
 
 
@@ -1575,30 +1633,24 @@ def download(
     verify_hash
         Whether to calculate and verify a hash of each downloaded file.
 
-        OpenNeuro publishes no checksums of its own, so verification falls back
-        to the S3 `ETag`. That is an MD5 only for single-part uploads;
-        multipart ones (in practice, files of 1 GiB or more) return a
-        digest-of-digests instead and cannot be checked at all. An `ETag` also
-        only ever describes what OpenNeuro has *stored*, so it cannot reveal a
-        file that was already corrupt at rest. NEMAR mirrors OpenNeuro
-        byte-for-byte and publishes a checksum for every file, which closes
-        both gaps.
+        OpenNeuro downloads use snapshot checksums (git-annex MD5 or SHA-256,
+        or Git blob SHA-1), including for multipart uploads. If no usable
+        checksum is available, a single-part S3 MD5 `ETag` is the fallback.
+        Without either, only the optional size check remains.
 
-        - `"auto"` (the default) verifies against NEMAR's checksums when the
-          files being downloaded include one at or above the multipart
-          threshold, and against the `ETag` otherwise. NEMAR is contacted only
-          when it can actually help, so most downloads are unaffected.
-        - `True` verifies using only what the source itself announces, never
-          contacting NEMAR.
-        - `"nemar"` always consults NEMAR, verifying every file it covers
-          regardless of size.
+        - `"auto"` (default) consults NEMAR only when a selected file of at
+          least 1 GiB lacks a usable snapshot checksum. Its manifest fills
+          gaps without replacing snapshot checksums.
+        - `True` uses only the selected source.
+        - `"nemar"` always consults NEMAR for OpenNeuro downloads. Use its
+          checksum instead of the snapshot checksum wherever available.
         - `False` disables hash checking.
 
-        `"auto"` and `"nemar"` apply only to `source="openneuro"`; a NEMAR
-        download already carries its own checksums. The single file NEMAR
-        rewrites (`dataset_description.json`) is never cross-verified. If NEMAR
-        is unreachable, or mirrors a different revision than the one being
-        downloaded, both degrade to the `True` behaviour rather than failing.
+        NEMAR checksums apply only to matching paths at the same revision,
+        excluding the rewritten `dataset_description.json`. If unavailable,
+        verification continues as for `True`. A hash mismatch never switches
+        checksum sources. Direct NEMAR downloads use their own manifest
+        for all modes except `False`.
     verify_size
         Whether to check if the downloaded file size matches what the server
         announced.
@@ -1617,7 +1669,7 @@ def download(
           non-MEEG modalities.
         - `"nemar"` uses the NEMAR mirror at UC San Diego
           (<https://nemar.org>), which carries the EEG, MEG, and iEEG datasets
-          published on OpenNeuro. The files are byte-for-byte identical, and
+          published on OpenNeuro. Some dataset metadata differs.
           NEMAR publishes per-file checksums that are verified during the
           download.
 
@@ -1755,19 +1807,20 @@ def download(
                     "Please check your includes."
                 )
 
-    # NEMAR's checksums only add anything to an *OpenNeuro* download; a NEMAR
-    # download already carries its own. "auto" pays the extra request only when
-    # the files actually being fetched include one too large for OpenNeuro's
-    # `ETag` to describe.
+    # Only an explicit request gives NEMAR priority over snapshot checksums.
     if source == "openneuro" and (
         verify_hash == "nemar"
         or (
             verify_hash == "auto"
-            and any((f.size or 0) >= _MULTIPART_THRESHOLD for f in files)
+            and any(
+                (f.size or 0) >= _MULTIPART_THRESHOLD and f.checksum is None
+                for f in files
+            )
         )
     ):
         files = _apply_nemar_checksums(
             files,
+            prefer_nemar=verify_hash == "nemar",
             dataset_id=dataset,
             tag=tag,
             max_retries=max_retries,

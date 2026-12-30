@@ -127,9 +127,9 @@ Paste the API key and press return.
 ### Download from the NEMAR mirror
 
 [NEMAR](https://nemar.org) is a partner archive at UC San Diego that mirrors
-the EEG, MEG, and iEEG datasets published on OpenNeuro. The files are
-byte-for-byte identical, and NEMAR publishes a checksum for every file, which
-`openneuro-py` verifies as it downloads.
+the EEG, MEG, and iEEG datasets published on OpenNeuro. NEMAR publishes a
+checksum for each file in its manifest, which `openneuro-py` verifies as it
+downloads.
 
 ```shell
 openneuro-py download --dataset=ds004840 --source=nemar
@@ -142,29 +142,36 @@ environment variable:
 export OPENNEURO_SOURCE=nemar
 ```
 
-### Stronger integrity checking for OpenNeuro downloads
+### Integrity checking for OpenNeuro downloads
 
-OpenNeuro publishes no checksums, so `openneuro-py` falls back to the S3
-`ETag`. That is an MD5 only for single-part uploads: files of 1 GiB or more are
-uploaded in parts and return a digest-of-digests, which cannot be checked at
-all. An `ETag` also only describes what OpenNeuro has *stored*, so it cannot
-reveal a file that was already corrupt at rest.
+`openneuro-py` checks files against the selected OpenNeuro snapshot, including
+existing files and resumed downloads. It reads MD5 or SHA-256 from git-annex
+keys and uses Git blob SHA-1 for regular Git files. This works even for
+multipart uploads and requires no Git or git-annex installation.
 
-Because NEMAR mirrors OpenNeuro byte-for-byte and publishes a checksum for
-every file, it can close both gaps. By default (`verify_hash="auto"`)
-`openneuro-py` consults NEMAR only when the files being downloaded include one
-past that threshold — most downloads never contact it:
+By default (`verify_hash="auto"`), if a selected file of at least 1 GiB lacks a
+usable snapshot checksum, `openneuro-py` asks NEMAR for missing checksums.
+Snapshot checksums take precedence in this mode. If neither source supplies
+a usable checksum, a single-part S3 MD5 `ETag` is the fallback. Multipart
+ETags are not file hashes. Without a usable hash, verification is limited
+to the size check when enabled and the size is known.
 
 ```shell
-# Always cross-check against NEMAR, whatever the file sizes:
+# Prefer NEMAR checksums regardless of size (verify_hash="nemar"):
 openneuro-py download --dataset=ds000246 --nemar-checksums
 
-# Never contact NEMAR; use only OpenNeuro's own ETags:
+# Use only the selected source (verify_hash=True):
 openneuro-py download --dataset=ds000246 --no-nemar-checksums
 ```
 
-If NEMAR is unreachable, or mirrors a different revision than the one being
-downloaded, this degrades to the `ETag` behaviour rather than failing.
+With `--nemar-checksums`, files still come from OpenNeuro, but each file is
+checked against NEMAR's checksum **instead of** OpenNeuro's when available.
+Only matching paths at the same revision qualify, excluding the rewritten
+`dataset_description.json`. If NEMAR is unavailable or coverage is incomplete,
+the downloader reports this and uses OpenNeuro verification for uncovered
+files. A checksum mismatch never triggers a switch to another checksum.
+
+Use `--no-verify-hash` (`verify_hash=False`) to disable hashing.
 
 ### Differences when downloading from NEMAR
 
