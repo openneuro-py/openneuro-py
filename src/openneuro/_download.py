@@ -284,6 +284,34 @@ def _make_hasher(algorithm: ChecksumAlgorithm, *, size: int | None) -> "hashlib.
     raise ValueError(f"Unknown checksum algorithm: {algorithm!r}")
 
 
+def _hash_local_file(
+    path: Path, algorithm: ChecksumAlgorithm, *, size: int | None
+) -> "hashlib._Hash":
+    """Hash local bytes using the whole file's size for the Git blob header."""
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, lambda: _make_hasher(algorithm, size=size))
+
+
+async def _hash_local_file_async(
+    path: Path, algorithm: ChecksumAlgorithm, *, size: int | None
+) -> "hashlib._Hash":
+    """Keep the file and verification slot in use until the reader closes."""
+    worker = asyncio.create_task(
+        asyncio.to_thread(_hash_local_file, path, algorithm, size=size)
+    )
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        # Cancelling the await cannot stop the thread. Even repeated cancellation
+        # must not let cleanup or replacement race the reader.
+        while not worker.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({worker})
+        if not worker.cancelled():
+            worker.exception()  # Observe any read error; cancellation takes priority.
+        raise
+
+
 @dataclasses.dataclass
 class _DownloadStats:
     """Running tallies of what was actually fetched over the network.
@@ -882,10 +910,10 @@ async def _attempt_download(
         remote_file_hash = resume.etag_md5 if use_etag else checksum
         mismatch = False
         if verify_hash and remote_file_hash is not None:
-            hash_ = _make_hasher(checksum_algorithm, size=remote_file_size)
-            async with verification_semaphore, aiofiles.open(outfile, "rb") as f:
-                while data := await f.read(65536):
-                    hash_.update(data)
+            async with verification_semaphore:
+                hash_ = await _hash_local_file_async(
+                    outfile, checksum_algorithm, size=remote_file_size
+                )
             mismatch = hash_.hexdigest() != remote_file_hash
 
         if mismatch:
@@ -1068,22 +1096,14 @@ async def _retrieve_and_write_to_disk(
         resume.remember_etag(response)
         remote_file_hash = resume.etag_md5
 
-    hash = (
-        _make_hasher(hash_algorithm, size=remote_file_size)
-        if verify_hash and remote_file_hash is not None
-        else None
-    )
-
-    # If we're resuming a download, ensure the already-downloaded
-    # parts of the file are fed into the hash function before
-    # we continue.
-    if hash is not None and mode == "ab":
-        async with aiofiles.open(outfile, "rb") as f:
-            while True:
-                data = await f.read(65536)
-                if not data:
-                    break
-                hash.update(data)
+    hash = None
+    if verify_hash and remote_file_hash is not None:
+        if mode == "ab":
+            hash = await _hash_local_file_async(
+                outfile, hash_algorithm, size=remote_file_size
+            )
+        else:
+            hash = _make_hasher(hash_algorithm, size=remote_file_size)
 
     stream_error = None
     async with aiofiles.open(outfile, mode=mode) as f:

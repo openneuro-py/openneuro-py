@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -726,10 +726,13 @@ def test_snapshot_verification(tmp_path, key, algorithm, etag, body):
         assert not (tmp_path / "file").exists()
 
 
+@pytest.mark.parametrize(
+    "key", [f"MD5E-s5--{_MD5}.meg4", f"SHA256E-s5--{_SHA256}.nii.gz", _BLOB]
+)
 @pytest.mark.parametrize("existing", [b"hello", b"HELLO", b"he", b"HE"])
-def test_snapshot_local_bytes(tmp_path, existing):
+def test_snapshot_local_bytes(tmp_path, existing, key):
     """Verify local bytes both before skipping and when appending a range."""
-    file = _snapshot_file(_BLOB, annexed=False)
+    file = _snapshot_file(key, annexed=key != _BLOB)
     target = tmp_path / "file"
     target.write_bytes(existing)
     client = _make_dataset_client(bodies={"file": b"hello"})
@@ -861,25 +864,66 @@ def test_existing_file_verification_is_bounded(tmp_path):
         (tmp_path / item.filename).write_bytes(b"hello")
 
     active = peak = 0
-    real_open = _download.aiofiles.open
+    lock = threading.Lock()
+    full = threading.Event()
+    file_digest = hashlib.file_digest
 
-    @asynccontextmanager
-    async def counted_open(path, mode):
+    def counted_digest(stream, digest):
         nonlocal active, peak
-        active += 1
-        peak = max(peak, active)
+        with lock:
+            active += 1
+            peak = max(peak, active)
+            if active == 4:
+                full.set()
         try:
-            async with real_open(path, mode) as stream:
-                yield stream
+            # Keep tiny files open until four readers have actually entered.
+            assert full.wait(timeout=5)
+            return file_digest(stream, digest)
         finally:
-            active -= 1
+            with lock:
+                active -= 1
 
     client = _make_dataset_client(bodies={})
-    with patch.object(_download.aiofiles, "open", counted_open):
+    with patch.object(hashlib, "file_digest", counted_digest):
         failures, stats = _run_download_files(tmp_path, client, files, verify_hash=True)
     assert not failures
     assert stats.n_files == 0
     assert peak == 4
+
+
+def test_local_hash_cancellation_waits_for_close(tmp_path):
+    """Cancellation must not return control to cleanup with an open reader."""
+    path = tmp_path / "file"
+    path.write_bytes(b"hello")
+    release = threading.Event()
+    file_digest = hashlib.file_digest
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        opened = loop.create_future()
+
+        def blocked_digest(stream, digest):
+            loop.call_soon_threadsafe(opened.set_result, stream)
+            assert release.wait(timeout=5)
+            return file_digest(stream, digest)
+
+        with patch.object(hashlib, "file_digest", blocked_digest):
+            task = asyncio.create_task(
+                _download._hash_local_file_async(path, "md5", size=5)
+            )
+            try:
+                stream = await asyncio.wait_for(opened, timeout=5)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    assert not task.done()
+            finally:
+                release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert stream.closed
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("etag", [_MD5, "z" * 32, _MD5 + "-2", None])
