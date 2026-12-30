@@ -81,8 +81,17 @@ openneuro-py download --dataset=ds000246 \
 
 ### Continue an interrupted download
 
-Interrupted downloads will resume where they left off when you run the command
-again.
+Run the same command again. `openneuro-py` skips files that pass verification
+and resumes partial downloads where possible. If the server doesn't support
+resuming, the download starts over for that file.
+
+### Replace a file that fails verification
+
+If an existing file has the expected size but the wrong checksum,
+`openneuro-py` downloads a new copy to a temporary location. It replaces the
+original only after the new copy passes the enabled checks. If the download
+or verification fails, the original stays in place. You'll need enough free
+disk space for the extra copy.
 
 ## Advanced usage – command line interface
 
