@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -624,6 +624,174 @@ def _run_download_files(tmp_path: Path, client, files, **kwargs):
             )
         )
     return failures, stats
+
+
+_MD5 = hashlib.md5(b"hello").hexdigest()
+_SHA256 = hashlib.sha256(b"hello").hexdigest()
+_BLOB = hashlib.sha1(b"blob 5\0hello").hexdigest()
+_EMPTY_BLOB = hashlib.sha1(b"blob 0\0").hexdigest()
+
+
+def _snapshot_file(key, *, annexed, size=5, tag=None):
+    raw = {
+        "id": "ds000246:1.0.1",
+        "files": [
+            dict(
+                filename="file",
+                urls=["https://example.org/file"],
+                id=key,
+                annexed=annexed,
+                directory=False,
+                size=size,
+            )
+        ],
+    }
+    data = {"snapshot": raw} if tag else {"dataset": {"latestSnapshot": raw}}
+    with (
+        patch.object(_download, "_check_snapshot_exists"),
+        patch.object(_download, "_retry_request", return_value={"data": data}) as query,
+    ):
+        snapshot = _download._get_openneuro_metadata(
+            dataset_id="ds000246", tag=tag, max_retries=0
+        )
+    fields = query.call_args.args[0].split()
+    assert "annexed" in fields and "directory" in fields
+    return snapshot.files[0]
+
+
+@pytest.mark.parametrize(
+    ("key", "flags", "size", "expected"),
+    [
+        (f"MD5-s5--{_MD5}", {"annexed": True}, 5, (_MD5, "md5")),
+        (f"SHA256E-s5--{_SHA256}", {"annexed": True}, None, (_SHA256, "sha256")),
+        (f"MD5E-s6--{_MD5}", {"annexed": True}, 5, None),
+        (f"MD5-s5--{_MD5}.txt", {"annexed": True}, 5, None),
+        (f"MD5E-s5--{_MD5}.", {"annexed": True}, 5, None),
+        (f"MD5E-s5--{_MD5}.txt/x", {"annexed": True}, 5, None),
+        (f"MD5E-s5--{_MD5}a", {"annexed": True}, 5, None),
+        (f"MD5E-s5--{_MD5[1:]}z", {"annexed": True}, 5, None),
+        (f"SHA256E-s5--{_MD5}", {"annexed": True}, 5, None),
+        (f"SHA1E-s5--{_BLOB}", {"annexed": True}, 5, None),
+        (f"MD5E-s5--{_MD5}", {"annexed": False}, 5, None),
+        (f"MD5E-s5--{_MD5}", {}, 5, None),
+        (_BLOB, {"annexed": True}, 5, None),
+        (_BLOB, {}, 5, None),
+        (_BLOB, {"annexed": False, "directory": None}, 5, None),
+        (_BLOB, {"annexed": False, "directory": True}, 5, None),
+        (_BLOB, {"annexed": False}, None, None),
+        (_BLOB, {"annexed": False}, 0, None),  # Ordinary symlink
+        (_EMPTY_BLOB, {"annexed": False}, 0, (_EMPTY_BLOB, "git")),
+        (_EMPTY_BLOB, {"annexed": False}, 5, None),
+        ("0" * 40, {"annexed": False}, 5, None),
+        ("z" * 40, {"annexed": False}, 5, None),
+        ("ds000246:" + _BLOB, {"annexed": False}, 5, None),
+    ],
+)
+def test_snapshot_checksum_shapes(key, flags, size, expected):
+    """Only unambiguous file IDs yield native checksums."""
+    flags = {"directory": False, **flags}
+    file = DatasetFile(filename="file", id=key, size=size, **flags)
+    assert file.checksum is None  # The shared model never interprets IDs.
+    assert _download._openneuro_checksum(file) == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "algorithm", "etag"),
+    [
+        (f"MD5E-s5--{_MD5}.meg4", "md5", "0" * 32 + "-2"),
+        (f"SHA256E-s5--{_SHA256}.nii.gz", "sha256", None),
+        (_BLOB, "git", hashlib.md5(b"HELLO").hexdigest()),
+    ],
+)
+@pytest.mark.parametrize("body", [b"hello", b"HELLO"])
+def test_snapshot_verification(tmp_path, key, algorithm, etag, body):
+    """A snapshot hash takes priority even over a plausible but wrong ETag."""
+    file = _snapshot_file(key, annexed=algorithm != "git", tag="1.0.1")
+    assert file.checksum_algorithm == algorithm
+    client = _make_dataset_client(bodies={"file": body}, etag=etag)
+    failures, _ = _run_download_files(
+        tmp_path, client, [file], verify_hash=True, max_retries=0
+    )
+    if body == b"hello":
+        assert not failures
+    else:
+        assert "Hash mismatch" in failures[0][1].reason
+        assert not (tmp_path / "file").exists()
+
+
+@pytest.mark.parametrize("existing", [b"hello", b"HELLO", b"he", b"HE"])
+def test_snapshot_local_bytes(tmp_path, existing):
+    """Verify local bytes both before skipping and when appending a range."""
+    file = _snapshot_file(_BLOB, annexed=False)
+    target = tmp_path / "file"
+    target.write_bytes(existing)
+    client = _make_dataset_client(bodies={"file": b"hello"})
+    if len(existing) == 2:
+        response = _mock_response(b"llo")
+        response.status_code = 206
+        response.ok = True
+        response.headers = {"Content-Range": "bytes 2-4/5"}
+        client.get = AsyncMock(return_value=response)
+    failures, stats = _run_download_files(
+        tmp_path, client, [file], verify_hash=True, max_retries=0
+    )
+    if existing == b"HE":
+        assert "Hash mismatch" in failures[0][1].reason
+        assert not target.exists()
+    else:
+        assert not failures
+        assert target.read_bytes() == b"hello"
+        assert stats.n_bytes == {b"hello": 0, b"HELLO": 5, b"he": 3}[existing]
+
+
+def test_existing_file_verification_is_bounded(tmp_path):
+    """Limit local reads independently of the three GET slots in this test."""
+    file = _snapshot_file(_BLOB, annexed=False)
+    files = [file.model_copy(update={"filename": str(i)}) for i in range(12)]
+    for item in files:
+        (tmp_path / item.filename).write_bytes(b"hello")
+
+    active = peak = 0
+    real_open = _download.aiofiles.open
+
+    @asynccontextmanager
+    async def counted_open(path, mode):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            async with real_open(path, mode) as stream:
+                yield stream
+        finally:
+            active -= 1
+
+    client = _make_dataset_client(bodies={})
+    with patch.object(_download.aiofiles, "open", counted_open):
+        failures, stats = _run_download_files(tmp_path, client, files, verify_hash=True)
+    assert not failures
+    assert stats.n_files == 0
+    assert peak == 4
+
+
+@pytest.mark.parametrize("etag", [_MD5, "z" * 32, _MD5 + "-2", None])
+def test_snapshot_fallback(tmp_path, etag):
+    """Only a single-part MD5 can catch corruption without a usable ID."""
+    file = _snapshot_file("unknown", annexed=True)
+    client = _make_dataset_client(bodies={"file": b"HELLO"}, etag=etag)
+    failures, _ = _run_download_files(
+        tmp_path, client, [file], verify_hash=True, max_retries=0
+    )
+    assert bool(failures) == (etag == _MD5)
+
+
+def test_snapshot_verification_disabled(tmp_path):
+    """Disabled verification ignores both the snapshot and the ETag."""
+    file = _snapshot_file(_BLOB, annexed=False)
+    client = _make_dataset_client(bodies={"file": b"HELLO"}, etag=_MD5)
+    with patch.object(_download, "_make_hasher") as hasher:
+        failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=False)
+    assert not failures
+    hasher.assert_not_called()
 
 
 def test_download_files_collects_failures(tmp_path: Path):
@@ -1437,6 +1605,7 @@ def _run_download_file(
                 retry_backoff=retry_backoff,
                 semaphore=semaphore,
                 head_semaphore=head_semaphore,
+                verification_semaphore=asyncio.Semaphore(1),
                 cooldown=cooldown or _download._HostCooldown(),
                 query_str="test query",
                 progress=progress,
@@ -2231,6 +2400,7 @@ def test_redirect_cooldown_does_not_block_other_hosts(
                         retry_backoff=0.5,
                         semaphore=semaphore,
                         head_semaphore=semaphore,
+                        verification_semaphore=asyncio.Semaphore(1),
                         cooldown=cooldown,
                         query_str="test",
                         progress=progress,
@@ -2581,7 +2751,7 @@ def test_download_uses_source_env_var(tmp_path: Path, monkeypatch: pytest.Monkey
 @pytest.mark.parametrize(
     ("verify_hash", "source", "sizes", "expected"),
     [
-        # "auto" asks only when a file too large for OpenNeuro's ETag is in play.
+        # These files have no snapshot checksum, so size determines the lookup.
         ("auto", "openneuro", [_download._MULTIPART_THRESHOLD], True),
         ("auto", "openneuro", [_download._MULTIPART_THRESHOLD - 1], False),
         ("auto", "openneuro", [10, 20], False),
@@ -2628,6 +2798,90 @@ def test_nemar_checksums_are_requested_only_when_useful(
         )
 
     assert mock_apply.called is expected
+
+
+@pytest.mark.parametrize(
+    ("verify", "other_size", "lookup_expected", "readme_checksum"),
+    [
+        ("auto", 5, False, None),
+        ("auto", _download._MULTIPART_THRESHOLD, True, None),
+        ("nemar", 5, True, None),
+        ("nemar", 5, True, ("bad", "md5")),
+        ("nemar", 5, True, ("z" * 64, "sha256")),
+        (True, 5, False, None),
+        (False, 5, False, None),
+    ],
+)
+def test_snapshot_checksum_priority(
+    tmp_path, verify, other_size, lookup_expected, readme_checksum, capsys
+):
+    """Only explicit NEMAR verification replaces covered snapshot checksums."""
+    size = _download._MULTIPART_THRESHOLD
+    native = _snapshot_file(f"MD5E-s{size}--{_MD5}", annexed=True, size=size)
+    other = DatasetFile(id="unknown", filename="other", size=other_size)
+    uncovered = _snapshot_file(_BLOB, annexed=False)
+    uncovered.filename = "README"
+    snapshot = Snapshot(id="ds000246:1.0.1", files=[native, other, uncovered])
+    manifest = {"file": ("0" * 32, "md5"), "other": (_SHA256, "sha256")}
+    if readme_checksum:
+        manifest["README"] = readme_checksum
+    with (
+        patch.object(_download, "_get_download_metadata", return_value=snapshot),
+        patch.object(_download, "_download_files", return_value=[]) as transfer,
+        patch.object(
+            _download._nemar, "get_checksums", return_value=manifest
+        ) as lookup,
+    ):
+        download(
+            dataset="ds000246",
+            target_dir=tmp_path,
+            source="openneuro",
+            verify_hash=verify,
+        )
+    assert lookup.called is lookup_expected
+    assert transfer.call_args.kwargs["verify_hash"] is bool(verify)
+    first, second, third = transfer.call_args.kwargs["files"]
+    assert first.checksum == ("0" * 32 if verify == "nemar" else _MD5)
+    assert second.checksum == (_SHA256 if lookup_expected else None)
+    assert third.checksum == _BLOB
+    assert native.checksum == _MD5  # Don't mutate the original snapshot.
+    if verify == "nemar":
+        output = " ".join(capsys.readouterr().err.split())
+        assert "Using NEMAR checksums for 2 of 3 files" in output
+        assert "Falling back to OpenNeuro verification" in output
+
+
+@pytest.mark.parametrize("body", [b"hello", b"other"])
+@pytest.mark.parametrize("prefer_nemar", [False, True])
+def test_checksum_selection_on_retry(tmp_path, body, prefer_nemar):
+    """Retries never switch to a different checksum, even if it matches."""
+    native = _snapshot_file(_BLOB, annexed=False)
+    digest = hashlib.sha256(b"other").hexdigest()
+    manifest = {"file": (digest, "sha256")}
+    with patch.object(_download._nemar, "get_checksums", return_value=manifest):
+        files = _download._apply_nemar_checksums(
+            [native],
+            dataset_id="ds000246",
+            tag="1.0.1",
+            max_retries=0,
+            retry_backoff=0,
+            metadata_timeout=1,
+            prefer_nemar=prefer_nemar,
+        )
+    client = _make_dataset_client(
+        bodies={"file": body}, etag=hashlib.md5(body).hexdigest()
+    )
+    client.get = AsyncMock(wraps=client.get)
+    failures, _ = _run_download_files(
+        tmp_path, client, files, verify_hash=True, max_retries=1
+    )
+    if body == (b"other" if prefer_nemar else b"hello"):
+        assert not failures
+        assert (tmp_path / "file").read_bytes() == body
+    else:
+        assert client.get.await_count == 2
+        assert f"expected {digest if prefer_nemar else _BLOB}" in failures[0][1].reason
+        assert not (tmp_path / "file").exists()
 
 
 def test_auto_ignores_the_size_of_excluded_files(tmp_path: Path):
@@ -2693,7 +2947,7 @@ def test_verify_hash_cli_mapping(argv, expected):
 
 
 def test_nemar_checksums_conflicts_with_no_verify_hash():
-    """Asking for stricter and no verification at once is refused."""
+    """Asking for NEMAR checksums and no verification at once is refused."""
     from typer.testing import CliRunner
 
     from openneuro._cli import app

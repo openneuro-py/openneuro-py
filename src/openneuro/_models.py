@@ -4,21 +4,19 @@ Only the inner payload objects (snapshots, files) are modeled here.
 The outer GraphQL response envelope (`{"data": {"dataset": ...}}`) is
 traversed with plain dict access in the download module.
 
-The same models describe files served by the NEMAR mirror (see
-`openneuro._nemar`), whose manifest additionally carries a per-file
-checksum. OpenNeuro's GraphQL API does not expose one, so the checksum
-fields are optional and left unset there.
+OpenNeuro snapshot file IDs and NEMAR manifests can both provide checksums.
 """
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
-#: Checksum algorithms that may appear in a NEMAR manifest.
+#: Supported snapshot and manifest checksum algorithms.
 #:
 #: `"git"` is a git *blob* hash: SHA-1 over ``b"blob <size>\0"`` followed by
 #: the file contents, not a plain SHA-1 of the contents.
 ChecksumAlgorithm = Literal["md5", "sha256", "git"]
+Checksum = tuple[str, ChecksumAlgorithm]
 
 
 class DatasetFile(BaseModel):
@@ -30,6 +28,9 @@ class DatasetFile(BaseModel):
     id: str
     checksum: str | None = None
     checksum_algorithm: ChecksumAlgorithm | None = None
+    # Currently only provided by OpenNeuro.
+    annexed: StrictBool | None = None
+    directory: StrictBool | None = None
 
 
 class Snapshot(BaseModel):

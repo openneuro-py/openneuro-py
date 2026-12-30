@@ -49,12 +49,11 @@ def download_cli(
         bool | None,
         typer.Option(
             "--nemar-checksums/--no-nemar-checksums",
-            help="Verify an OpenNeuro download against NEMAR's checksums. "
-            "OpenNeuro publishes none of its own, so files of 1 GiB or more "
-            "(uploaded to S3 in parts) cannot be checked at all. By default "
-            "NEMAR is consulted only when such a file is being downloaded; "
-            "--nemar-checksums always consults it, --no-nemar-checksums never "
-            "does. Ignored when --source=nemar, which always ships checksums.",
+            help="Prefer NEMAR checksums for OpenNeuro downloads, falling back "
+            "to OpenNeuro verification where unavailable. By default NEMAR "
+            "only fills gaps if a selected file of at least 1 GiB lacks a "
+            "snapshot checksum. --no-nemar-checksums skips the lookup. "
+            "Ignored when --source=nemar.",
         ),
     ] = None,
     verify_size: Annotated[
@@ -101,7 +100,7 @@ def download_cli(
     if nemar_checksums and not verify_hash:
         raise typer.BadParameter(
             "--nemar-checksums cannot be combined with --no-verify-hash: the "
-            "first asks for stricter verification, the second for none."
+            "first asks for NEMAR verification, the second for none."
         )
     # --no-verify-hash means no hashing at all; otherwise --nemar-checksums
     # decides how hard we look: unset consults NEMAR only when it can help.
