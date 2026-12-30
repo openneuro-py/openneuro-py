@@ -819,6 +819,7 @@ def test_terminal_failure_reported_immediately(tmp_path: Path):
         (b"wrong", hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
         (b'{"error":"busy"}', hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
         (b"too long", hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+        (b"", hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
     ],
 )
 def test_hash_mismatch_retry(

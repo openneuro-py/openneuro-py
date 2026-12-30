@@ -1087,9 +1087,8 @@ async def _retrieve_and_write_to_disk(
                 raise
 
         if remote_file_size is not None and local_file_size != remote_file_size:
-            # Keep short files for resumption. Only a complete download can
-            # be checked against the full-file checksum.
-            if local_file_size > remote_file_size:
+            # Only a nonempty prefix can be resumed.
+            if local_file_size == 0 or local_file_size > remote_file_size:
                 discard_response()
             raise _RetryableError(
                 f"Size mismatch for {remote_path}: expected "
