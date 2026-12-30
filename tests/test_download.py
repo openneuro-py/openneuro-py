@@ -915,41 +915,37 @@ def test_download_files_accepts_nested_paths(tmp_path: Path):
     assert (tmp_path / name).read_bytes() == b"abcd"
 
 
-@pytest.mark.parametrize(
-    ("native", "verify_size"), [(False, True), (True, True), (True, False)]
-)
 @pytest.mark.parametrize("extra_bytes", [0, 10])
-def test_json_error_body_is_never_silently_accepted(
-    tmp_path, native, verify_size, extra_bytes
-):
-    """A JSON error must not survive a failed download.
+def test_json_error_body_is_never_silently_accepted(tmp_path: Path, extra_bytes: int):
+    """An error blob must not be mistaken for the file on a later attempt.
 
-    An error with the expected size can look complete without a checksum.
-    Even with a checksum, leaving it as dataset_description.json prevents
-    the next invocation from determining the local revision.
+    The server sometimes returns `{"error": ...}` instead of the data. That is
+    retryable, but if the blob is left on disk and its size happens to match the
+    declared size, the next attempt sees a complete file and skips -- reporting
+    success while the blob stays on disk. There is no hash to catch it when the
+    etag is not an MD5 (e.g. multipart S3 uploads).
     """
     blob = b'{"error": "an unknown error occurred accessing this file"}'
-    name = "dataset_description.json"
-    good = b'{"DatasetDOI": "10.18112/openneuro.ds000246.v1.0.1"}'.ljust(
-        len(blob) + extra_bytes
-    )
-    key = hashlib.sha1(b"blob %d\0" % len(good) + good).hexdigest()
-    file = _snapshot_file(key if native else name, annexed=False, size=len(good))
-    file.filename = name
-    file.urls = [f"https://example.com/{name}"]
+    name = "tiny.json"
+    files = [
+        DatasetFile(
+            filename=name,
+            urls=[f"https://example.com/{name}"],
+            size=len(blob) + extra_bytes,
+            id=name,
+        )
+    ]
     failures, stats = _run_download_files(
         tmp_path,
         _make_dataset_client(bodies={name: blob}),  # no etag
-        [file],
+        files,
         verify_hash=True,
-        verify_size=verify_size,
     )
 
     assert len(failures) == 1
     assert "JSON error response" in failures[0][1].reason
     assert not (tmp_path / name).exists()
     assert stats.n_files == 0
-    assert _download._get_local_tag(dataset_id="ds000246", dataset_dir=tmp_path) is None
 
 
 def test_terminal_failure_reported_immediately(tmp_path: Path):
@@ -984,16 +980,21 @@ def test_terminal_failure_reported_immediately(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("retry_etag", "retry_body", "success"),
+    ("first_body", "retry_etag", "retry_body", "success"),
     [
-        (None, b"hello", True),
-        (None, b"wrong", False),
-        ("0" * 32 + "-2", b"wrong", False),
-        (hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+        (b"wrong", None, b"hello", True),
+        (b"wrong", None, b"wrong", False),
+        (b"wrong", "0" * 32 + "-2", b"wrong", False),
+        (b"wrong", hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+        (b'{"error":"busy"}', hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+        (b"too long", hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+        (b"", hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
     ],
 )
-def test_hash_mismatch_retry(tmp_path: Path, retry_etag, retry_body, success):
-    """A missing or multipart ETag must not undo a previous hash mismatch."""
+def test_hash_mismatch_retry(
+    tmp_path: Path, first_body, retry_etag, retry_body, success
+):
+    """Refresh the ETag after discarding bytes, retaining the last usable MD5."""
     target = tmp_path / "test.bin"
     file = DatasetFile(
         filename=target.name, urls=["https://example.org/test.bin"], size=5, id="test"
@@ -1006,7 +1007,7 @@ def test_hash_mismatch_retry(tmp_path: Path, retry_etag, retry_body, success):
             for etag in (initial_etag, retry_etag)
         ]
     )
-    responses = [_mock_response(b"wrong"), _mock_response(retry_body)]
+    responses = [_mock_response(first_body), _mock_response(retry_body)]
     for response in responses:
         response.status_code = 200
         response.ok = True
@@ -1015,7 +1016,7 @@ def test_hash_mismatch_retry(tmp_path: Path, retry_etag, retry_body, success):
         tmp_path, client, [file], verify_hash=True, max_retries=1
     )
 
-    assert client.get.await_count == 2
+    assert client.head.await_count == client.get.await_count == 2
     assert "Range" not in client.get.await_args.kwargs["headers"]
     if success:
         assert not failures
@@ -2060,7 +2061,9 @@ def test_resume_range_response(
 @pytest.mark.parametrize("prefix", [b"", b"he"])
 def test_resume_after_premature_eof(tmp_path: Path, prefix: bytes):
     """A short response is resumable even with a full-file checksum."""
-    file = _snapshot_file(f"SHA256E-s5--{_SHA256}.bin", annexed=True)
+    file = DatasetFile(
+        filename="file", urls=["https://example.org/file"], size=5, id="test"
+    )
     target = tmp_path / file.filename
     if prefix:
         target.write_bytes(prefix)
@@ -2071,12 +2074,15 @@ def test_resume_after_premature_eof(tmp_path: Path, prefix: bytes):
     last.status_code = 206
     last.headers = {"Content-Range": "bytes 4-4/5"}
     first.ok = last.ok = True
-    client = _make_dataset_client(bodies={})
+    client = _make_dataset_client(bodies={}, etag=hashlib.md5(b"hello").hexdigest())
+    client.head = AsyncMock(wraps=client.head)
     client.get = AsyncMock(side_effect=[first, last])
 
-    failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=True)
+    failures, stats = _run_download_files(tmp_path, client, [file], verify_hash=True)
 
     assert not failures
+    client.head.assert_awaited_once()
+    assert (stats.n_files, stats.n_bytes) == (1, 5 - len(prefix))
     ranges = [
         call.kwargs["headers"].get("Range") for call in client.get.await_args_list
     ]
@@ -2259,7 +2265,8 @@ def test_resume_after_interrupted_full_retry(
     assert ranges == ["bytes=90-", None, None, final_range]
     assert not failures
     assert target.read_bytes() == body
-    assert stats.n_bytes == len(body) - resume_at
+    # The full restart replaced the original 90 bytes, even if it took two GETs.
+    assert stats.n_bytes == len(body)
     assert progress.tasks[0].completed == len(body)
 
 

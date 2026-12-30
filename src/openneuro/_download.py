@@ -182,6 +182,8 @@ class _ResumeState:
     probe_complete: bool = False
     # A retry may refresh the checksum, but must not silently lose it.
     etag_md5: str | None = None
+    # Bytes written by this run that are still part of the file.
+    retained_bytes: int = 0
 
 
 def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
@@ -886,6 +888,10 @@ async def _attempt_download(
             # Download complete, skip.
             if not is_retry:
                 progress.update(overall_task, advance=remote_file_size or 0)
+            elif resume.retained_bytes:
+                # A previous GET wrote the entire file before a network error.
+                stats.n_files += 1
+                stats.n_bytes += resume.retained_bytes
             return
     elif partial:
         desc = f"Resuming {outfile.name}"
@@ -1038,7 +1044,7 @@ async def _retrieve_and_write_to_disk(
     overall_task: TaskID,
     hash_algorithm: ChecksumAlgorithm = "md5",
 ) -> int:
-    """Stream the response to disk, returning the number of bytes downloaded."""
+    """Return bytes retained from this and earlier attempts of the same run."""
     hash = (
         _make_hasher(hash_algorithm, size=remote_file_size)
         if verify_hash and remote_file_hash is not None
@@ -1067,8 +1073,11 @@ async def _retrieve_and_write_to_disk(
         )
 
     async with aiofiles.open(outfile, mode=mode) as f:
+        if mode == "wb":
+            resume.retained_bytes = 0
         if restarting:
             await f.write(prefix)
+            resume.retained_bytes = len(prefix)
             resume.require_full_get = False
             progress.update(overall_task, advance=len(prefix) - local_file_size)
             local_file_size = len(prefix)
@@ -1082,7 +1091,6 @@ async def _retrieve_and_write_to_disk(
             completed=local_file_size,
         )
         try:
-            downloaded = len(prefix)
             # The default chunk_size=-1 yields data as it arrives off the
             # socket (as httpx's aiter_bytes did), which niquests recommends
             # for performance. Compression is disabled (Accept-Encoding: ""),
@@ -1091,54 +1099,54 @@ async def _retrieve_and_write_to_disk(
                 await f.write(chunk)
                 progress.update(file_task, advance=len(chunk))
                 progress.update(overall_task, advance=len(chunk))
-                downloaded += len(chunk)
+                resume.retained_bytes += len(chunk)
                 if hash is not None:
                     hash.update(chunk)
         finally:
             progress.remove_task(file_task)
 
-    got = hash.hexdigest() if hash is not None else None
-    if not verify_size and (got is None or got == remote_file_hash):
-        return downloaded
+    def discard_response() -> None:
+        # Refresh the probe on retry, but keep the last usable ETag.
+        resume.probe_complete = False
+        resume.retained_bytes = 0
+        progress.update(overall_task, advance=-outfile.stat().st_size)
+        outfile.unlink()
 
     # Closing the file above also flushed its contents.
-    local_file_size = outfile.stat().st_size
-    if not restarting and local_file_size < _JSON_ERROR_LIMIT:
+    if verify_size:
+        local_file_size = outfile.stat().st_size
         # Never resume from a JSON error, even if it looks like a short file.
-        try:
-            with contextlib.suppress(OSError):
+        if not restarting and local_file_size < _JSON_ERROR_LIMIT:
+            try:
                 _check_json_error(outfile.read_bytes(), remote_path)
-        except _RetryableError:
-            progress.update(overall_task, advance=-local_file_size)
-            outfile.unlink()
-            raise
+            except OSError:
+                pass
+            except _RetryableError:
+                discard_response()
+                raise
 
-    if (
-        verify_size
-        and remote_file_size is not None
-        and local_file_size != remote_file_size
-    ):
-        # A short file can be resumed. Its prefix cannot match a full-file hash.
-        if local_file_size > remote_file_size:
-            progress.update(overall_task, advance=-local_file_size)
-            outfile.unlink()
-        raise _RetryableError(
-            f"Size mismatch for {remote_path}: expected "
-            f"{remote_file_size} bytes, but downloaded "
-            f"{local_file_size} bytes"
-        )
+        if remote_file_size is not None and local_file_size != remote_file_size:
+            # Only a nonempty prefix can be resumed.
+            if local_file_size == 0 or local_file_size > remote_file_size:
+                discard_response()
+            raise _RetryableError(
+                f"Size mismatch for {remote_path}: expected "
+                f"{remote_file_size} bytes, but downloaded "
+                f"{local_file_size} bytes"
+            )
 
-    if got is not None and got != remote_file_hash:
-        # Discard rejected bytes even on the last attempt. Otherwise a
-        # later run without a checksum could accept them by size alone.
-        resume.probe_complete = False
-        progress.update(overall_task, advance=-local_file_size)
-        outfile.unlink()
-        raise _RetryableError(
-            f"Hash mismatch for {remote_path}: expected {remote_file_hash}, got {got}"
-        )
+    if hash is not None:
+        got = hash.hexdigest()
+        if got != remote_file_hash:
+            # Discard rejected bytes even on the last attempt. Otherwise a
+            # later run without a checksum could accept them by size alone.
+            discard_response()
+            raise _RetryableError(
+                f"Hash mismatch for {remote_path}: "
+                f"expected {remote_file_hash}, got {got}"
+            )
 
-    return downloaded
+    return resume.retained_bytes
 
 
 async def _refresh_progress(progress: Progress, interval: float = 0.1) -> None:
