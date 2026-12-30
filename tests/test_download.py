@@ -811,16 +811,20 @@ def test_terminal_failure_reported_immediately(tmp_path: Path):
 
 
 @pytest.mark.parametrize(
-    ("retry_etag", "retry_body", "success"),
+    ("first_body", "retry_etag", "retry_body", "success"),
     [
-        (None, b"hello", True),
-        (None, b"wrong", False),
-        ("0" * 32 + "-2", b"wrong", False),
-        (hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+        (b"wrong", None, b"hello", True),
+        (b"wrong", None, b"wrong", False),
+        (b"wrong", "0" * 32 + "-2", b"wrong", False),
+        (b"wrong", hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+        (b'{"error":"busy"}', hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
+        (b"too long", hashlib.md5(b"fresh").hexdigest(), b"fresh", True),
     ],
 )
-def test_hash_mismatch_retry(tmp_path: Path, retry_etag, retry_body, success):
-    """A missing or multipart ETag must not undo a previous hash mismatch."""
+def test_hash_mismatch_retry(
+    tmp_path: Path, first_body, retry_etag, retry_body, success
+):
+    """Refresh the ETag after discarding bytes, retaining the last usable MD5."""
     target = tmp_path / "test.bin"
     file = DatasetFile(
         filename=target.name, urls=["https://example.org/test.bin"], size=5, id="test"
@@ -833,7 +837,7 @@ def test_hash_mismatch_retry(tmp_path: Path, retry_etag, retry_body, success):
             for etag in (initial_etag, retry_etag)
         ]
     )
-    responses = [_mock_response(b"wrong"), _mock_response(retry_body)]
+    responses = [_mock_response(first_body), _mock_response(retry_body)]
     for response in responses:
         response.status_code = 200
         response.ok = True
@@ -842,7 +846,7 @@ def test_hash_mismatch_retry(tmp_path: Path, retry_etag, retry_body, success):
         tmp_path, client, [file], verify_hash=True, max_retries=1
     )
 
-    assert client.get.await_count == 2
+    assert client.head.await_count == client.get.await_count == 2
     assert "Range" not in client.get.await_args.kwargs["headers"]
     if success:
         assert not failures
@@ -1900,11 +1904,14 @@ def test_resume_after_premature_eof(tmp_path: Path, prefix: bytes):
     last.headers = {"Content-Range": "bytes 4-4/5"}
     first.ok = last.ok = True
     client = _make_dataset_client(bodies={}, etag=hashlib.md5(b"hello").hexdigest())
+    client.head = AsyncMock(wraps=client.head)
     client.get = AsyncMock(side_effect=[first, last])
 
-    failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=True)
+    failures, stats = _run_download_files(tmp_path, client, [file], verify_hash=True)
 
     assert not failures
+    client.head.assert_awaited_once()
+    assert (stats.n_files, stats.n_bytes) == (1, 5 - len(prefix))
     ranges = [
         call.kwargs["headers"].get("Range") for call in client.get.await_args_list
     ]
@@ -2087,7 +2094,8 @@ def test_resume_after_interrupted_full_retry(
     assert ranges == ["bytes=90-", None, None, final_range]
     assert not failures
     assert target.read_bytes() == body
-    assert stats.n_bytes == len(body) - resume_at
+    # The full restart replaced the original 90 bytes, even if it took two GETs.
+    assert stats.n_bytes == len(body)
     assert progress.tasks[0].completed == len(body)
 
 
