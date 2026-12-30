@@ -2391,7 +2391,7 @@ def test_resume_full_get_fallback_fails(tmp_path: Path):
     ids=["complete", "timeout", "short-eof"],
 )
 def test_resume_ignores_json_error_prefix(tmp_path: Path, ending: bytes | Exception):
-    """A short OpenNeuro error must not become the prefix of a resumed file."""
+    """A rejected restart must contribute neither bytes nor an ETag."""
     body = b"0123456789" * 10
     target = tmp_path / "test.txt"
     target.write_bytes(body[:90])
@@ -2407,6 +2407,8 @@ def test_resume_ignores_json_error_prefix(tmp_path: Path, ending: bytes | Except
         if len(ranges) == 1:
             response = _mock_response(b'{"error": "an unknown error ', ending)
             response.status_code = 200
+            error = b'{"error": "an unknown error occurred accessing this file"}'
+            response.headers = {"etag": hashlib.md5(error).hexdigest()}
         else:
             offset = int(requested[6:-1]) if requested else 0
             response = _mock_response(body[offset:])
@@ -2424,6 +2426,29 @@ def test_resume_ignores_json_error_prefix(tmp_path: Path, ending: bytes | Except
     assert target.read_bytes() == body
     assert ranges == ["bytes=90-", "bytes=90-"]
     assert progress.tasks[0].completed == len(body)
+
+
+def test_rejected_restart_keeps_previous_etag(tmp_path):
+    """Discarding a restart's ETag must not disable verification of the retry."""
+    file = _snapshot_file("unknown", annexed=True)
+    first = _mock_response(b"he")
+    first.headers = {"etag": _MD5}
+    restart = _mock_response(b'{"er')
+    restart.headers = {"etag": hashlib.md5(b"heXXX").hexdigest()}
+    first.status_code = restart.status_code = 200
+    last = _mock_response(b"XXX")
+    last.status_code = 206
+    last.headers = {"Content-Range": "bytes 2-4/5"}
+    first.ok = restart.ok = last.ok = True
+    client = _make_dataset_client(bodies={})
+    client.get = AsyncMock(side_effect=[first, restart, last])
+    failures, _ = _run_download_files(
+        tmp_path, client, [file], verify_hash=True, max_retries=2
+    )
+    assert client.get.await_count == 3
+    assert len(failures) == 1
+    assert f"expected {_MD5}" in failures[0][1].reason
+    assert not (tmp_path / "file").exists()
 
 
 @pytest.mark.parametrize("restart", [False, True])

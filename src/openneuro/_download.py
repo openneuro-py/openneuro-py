@@ -937,7 +937,6 @@ async def _attempt_download(
                     response = await get(request_headers)
             # Explicitly close for niquests < 3.19, where AsyncResponse
             # isn't an async context manager yet.
-            previous_etag = resume.etag_md5
             try:
                 if not response.ok:
                     raise _DownloadError(
@@ -968,8 +967,6 @@ async def _attempt_download(
                     outfile = resume.download_path(outfile)
                     local_file_size = 0
 
-                if use_etag:
-                    resume.remember_etag(response)
                 return await _retrieve_and_write_to_disk(
                     response=response,
                     outfile=outfile,
@@ -979,17 +976,13 @@ async def _attempt_download(
                     desc=desc,
                     local_file_size=local_file_size,
                     remote_file_size=remote_file_size,
-                    remote_file_hash=resume.etag_md5 if use_etag else checksum,
+                    remote_file_hash=checksum,
                     verify_hash=verify_hash,
                     verify_size=verify_size,
                     progress=progress,
                     overall_task=overall_task,
                     hash_algorithm=checksum_algorithm,
                 )
-            except _JSONErrorResponse:
-                # The ETag describes the error payload, not the file.
-                resume.etag_md5 = previous_etag
-                raise
             finally:
                 await response.close()
     except allowed_retry_exceptions as exc:
@@ -1022,7 +1015,7 @@ async def _read_restart_prefix(
             if len(pending) >= _JSON_ERROR_LIMIT:
                 return pending
     except allowed_retry_exceptions:
-        # A complete error before a timeout must roll back its ETag too.
+        # Report a complete error even if the stream subsequently timed out.
         if expected_size is not None:
             _check_json_error(pending, remote_path)
         raise
@@ -1059,6 +1052,22 @@ async def _retrieve_and_write_to_disk(
     hash_algorithm: ChecksumAlgorithm = "md5",
 ) -> int:
     """Return bytes retained from this and earlier attempts of the same run."""
+    restarting = mode == "wb" and local_file_size > 0
+    chunks = aiter(await response.iter_content())
+    prefix = b""
+    if restarting:
+        prefix = await _read_restart_prefix(
+            chunks,
+            remote_path=remote_path,
+            expected_size=remote_file_size if verify_size else None,
+        )
+
+    # A rejected restart must not change the checksum of the retained prefix.
+    previous_etag = resume.etag_md5
+    if verify_hash and remote_file_hash is None:
+        resume.remember_etag(response)
+        remote_file_hash = resume.etag_md5
+
     hash = (
         _make_hasher(hash_algorithm, size=remote_file_size)
         if verify_hash and remote_file_hash is not None
@@ -1075,16 +1084,6 @@ async def _retrieve_and_write_to_disk(
                 if not data:
                     break
                 hash.update(data)
-
-    restarting = mode == "wb" and local_file_size > 0
-    chunks = aiter(await response.iter_content())
-    prefix = b""
-    if restarting:
-        prefix = await _read_restart_prefix(
-            chunks,
-            remote_path=remote_path,
-            expected_size=remote_file_size if verify_size else None,
-        )
 
     stream_error = None
     async with aiofiles.open(outfile, mode=mode) as f:
@@ -1136,6 +1135,8 @@ async def _retrieve_and_write_to_disk(
             except OSError:
                 pass
             except _JSONErrorResponse:
+                # The ETag describes the error payload, not the file.
+                resume.etag_md5 = previous_etag
                 discard_response()
                 raise
 
