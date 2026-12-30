@@ -746,7 +746,8 @@ def test_download_files_accepts_nested_paths(tmp_path: Path):
     assert (tmp_path / name).read_bytes() == b"abcd"
 
 
-def test_json_error_body_is_never_silently_accepted(tmp_path: Path):
+@pytest.mark.parametrize("extra_bytes", [0, 10])
+def test_json_error_body_is_never_silently_accepted(tmp_path: Path, extra_bytes: int):
     """An error blob must not be mistaken for the file on a later attempt.
 
     The server sometimes returns `{"error": ...}` instead of the data. That is
@@ -759,7 +760,10 @@ def test_json_error_body_is_never_silently_accepted(tmp_path: Path):
     name = "tiny.json"
     files = [
         DatasetFile(
-            filename=name, urls=[f"https://example.com/{name}"], size=len(blob), id=name
+            filename=name,
+            urls=[f"https://example.com/{name}"],
+            size=len(blob) + extra_bytes,
+            id=name,
         )
     ]
     failures, stats = _run_download_files(
@@ -1877,6 +1881,35 @@ def test_resume_range_response(
     assert target.read_bytes() == body
     assert stats.n_bytes == (3 if status == 206 and len(ranges) == 1 else 5)
     assert progress.tasks[0].completed == len(body)
+
+
+@pytest.mark.parametrize("prefix", [b"", b"he"])
+def test_resume_after_premature_eof(tmp_path: Path, prefix: bytes):
+    """A short response is resumable even with a full-file checksum."""
+    file = DatasetFile(
+        filename="file", urls=["https://example.org/file"], size=5, id="test"
+    )
+    target = tmp_path / file.filename
+    if prefix:
+        target.write_bytes(prefix)
+    first = _mock_response(b"hell"[len(prefix) :])
+    first.status_code = 206 if prefix else 200
+    first.headers = {"Content-Range": "bytes 2-4/5"} if prefix else {}
+    last = _mock_response(b"o")
+    last.status_code = 206
+    last.headers = {"Content-Range": "bytes 4-4/5"}
+    first.ok = last.ok = True
+    client = _make_dataset_client(bodies={}, etag=hashlib.md5(b"hello").hexdigest())
+    client.get = AsyncMock(side_effect=[first, last])
+
+    failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=True)
+
+    assert not failures
+    ranges = [
+        call.kwargs["headers"].get("Range") for call in client.get.await_args_list
+    ]
+    assert ranges == ["bytes=2-" if prefix else None, "bytes=4-"]
+    assert target.read_bytes() == b"hello"
 
 
 @pytest.mark.parametrize("prefix", [b"", b"he"])

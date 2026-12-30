@@ -1058,6 +1058,32 @@ async def _retrieve_and_write_to_disk(
         finally:
             progress.remove_task(file_task)
 
+    # Closing the file above also flushed its contents.
+    if verify_size:
+        local_file_size = outfile.stat().st_size
+        # Never resume from a JSON error, even if it looks like a short file.
+        if not restarting and local_file_size < _JSON_ERROR_LIMIT:
+            try:
+                _check_json_error(outfile.read_bytes(), remote_path)
+            except OSError:
+                pass
+            except _RetryableError:
+                progress.update(overall_task, advance=-local_file_size)
+                outfile.unlink()
+                raise
+
+        if remote_file_size is not None and local_file_size != remote_file_size:
+            # Keep short files for resumption. Only a complete download can
+            # be checked against the full-file checksum.
+            if local_file_size > remote_file_size:
+                progress.update(overall_task, advance=-local_file_size)
+                outfile.unlink()
+            raise _RetryableError(
+                f"Size mismatch for {remote_path}: expected "
+                f"{remote_file_size} bytes, but downloaded "
+                f"{local_file_size} bytes"
+            )
+
     if verify_hash and remote_file_hash is not None:
         got = hash.hexdigest()
         if got != remote_file_hash:
@@ -1070,26 +1096,6 @@ async def _retrieve_and_write_to_disk(
                 f"Hash mismatch for {remote_path}: "
                 f"expected {remote_file_hash}, got {got}"
             )
-
-    # Closing the file above also flushed its contents.
-    if verify_size:
-        local_file_size = outfile.stat().st_size
-        if remote_file_size is not None and local_file_size != remote_file_size:
-            raise _RetryableError(
-                f"Size mismatch for {remote_path}: expected "
-                f"{remote_file_size} bytes, but downloaded "
-                f"{local_file_size} bytes"
-            )
-
-    if not restarting and verify_size and local_file_size < _JSON_ERROR_LIMIT:
-        try:
-            _check_json_error(outfile.read_bytes(), remote_path)
-        except OSError:
-            pass
-        except _RetryableError:
-            progress.update(overall_task, advance=-local_file_size)
-            outfile.unlink()
-            raise
 
     return downloaded
 
