@@ -179,8 +179,9 @@ class _ResumeState:
     require_full_get: bool = False
     # Remember which metadata request the server accepts across retries.
     probe_method: Literal["head", "range", "get"] = "head"
-    # None means not yet probed; an empty string means no ETag was returned.
-    etag: str | None = None
+    probe_complete: bool = False
+    # A retry may refresh the checksum, but must not silently lose it.
+    etag_md5: str | None = None
 
 
 def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
@@ -759,7 +760,7 @@ async def _attempt_download(
 
     # Phase 1: Probe once per file. After a rate-limited GET, repeating the
     # probe could consume the only request allowed in the next window.
-    if resume.etag is None:
+    if not resume.probe_complete:
         try:
             async with cooldown.slot(url, head_semaphore) as before_request:
                 if resume.probe_method == "head":
@@ -787,7 +788,13 @@ async def _attempt_download(
                         hint=hint,
                         url=url,
                     )
-                resume.etag = response.headers.get("etag") or ""
+                # Only single-part S3 ETags describe the contents' MD5.
+                # Keep the last usable one if a later probe omits it or
+                # returns a multipart digest ("<hash>-<parts>").
+                etag = (response.headers.get("etag") or "").strip('"')
+                if re.fullmatch(r"[0-9a-fA-F]{32}", etag):
+                    resume.etag_md5 = etag.lower()
+                resume.probe_complete = True
         except allowed_retry_exceptions as exc:
             raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
 
@@ -803,12 +810,8 @@ async def _attempt_download(
         remote_file_hash: str | None = checksum
         hash_algorithm: ChecksumAlgorithm = checksum_algorithm
     else:
-        # OpenNeuro publishes no checksum, so fall back to the S3 `ETag`, which
-        # holds the MD5 for single-part uploads. Multipart uploads instead give
-        # a "<hash>-<parts>" digest that is not an MD5 of the contents, so only
-        # a bare 32-character hex value can be trusted here.
-        etag_hash = resume.etag.strip('"')
-        remote_file_hash = etag_hash if len(etag_hash) == 32 else None
+        # OpenNeuro publishes no checksum, so fall back to the S3 ETag.
+        remote_file_hash = resume.etag_md5
         hash_algorithm = "md5"
 
     # Phase 2: Local file check (no semaphore held — allows other tasks
@@ -1055,25 +1058,28 @@ async def _retrieve_and_write_to_disk(
         finally:
             progress.remove_task(file_task)
 
-        if verify_hash and remote_file_hash is not None:
-            got = hash.hexdigest()
-            if got != remote_file_hash:
-                resume.etag = None  # Recheck the remote hash on the next attempt.
-                raise _RetryableError(
-                    f"Hash mismatch for {remote_path}: "
-                    f"expected {remote_file_hash}, got {got}"
-                )
+    if verify_hash and remote_file_hash is not None:
+        got = hash.hexdigest()
+        if got != remote_file_hash:
+            # Discard rejected bytes even on the last attempt. Otherwise a
+            # later run without a checksum could accept them by size alone.
+            resume.probe_complete = False
+            progress.update(overall_task, advance=-outfile.stat().st_size)
+            outfile.unlink()
+            raise _RetryableError(
+                f"Hash mismatch for {remote_path}: "
+                f"expected {remote_file_hash}, got {got}"
+            )
 
-        # Check the file was completely downloaded.
-        if verify_size:
-            await f.flush()
-            local_file_size = outfile.stat().st_size
-            if remote_file_size is not None and local_file_size != remote_file_size:
-                raise _RetryableError(
-                    f"Size mismatch for {remote_path}: expected "
-                    f"{remote_file_size} bytes, but downloaded "
-                    f"{local_file_size} bytes"
-                )
+    # Closing the file above also flushed its contents.
+    if verify_size:
+        local_file_size = outfile.stat().st_size
+        if remote_file_size is not None and local_file_size != remote_file_size:
+            raise _RetryableError(
+                f"Size mismatch for {remote_path}: expected "
+                f"{remote_file_size} bytes, but downloaded "
+                f"{local_file_size} bytes"
+            )
 
     if not restarting and verify_size and local_file_size < _JSON_ERROR_LIMIT:
         try:
