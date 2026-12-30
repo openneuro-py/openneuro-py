@@ -689,11 +689,10 @@ def _snapshot_file(key, *, annexed, size=5, tag=None):
 )
 def test_snapshot_checksum_shapes(key, flags, size, expected):
     """Only unambiguous file IDs yield native checksums."""
-    file = DatasetFile(filename="file", id=key, size=size)
+    flags = {"directory": False, **flags}
+    file = DatasetFile(filename="file", id=key, size=size, **flags)
     assert file.checksum is None  # The shared model never interprets IDs.
-    assert (
-        _download._openneuro_checksum(file, {"directory": False, **flags}) == expected
-    )
+    assert _download._openneuro_checksum(file) == expected
 
 
 @pytest.mark.parametrize(

@@ -496,12 +496,11 @@ def _get_download_metadata(
     )
 
 
-def _openneuro_checksum(file: DatasetFile, metadata: dict[str, Any]) -> Checksum | None:
+def _openneuro_checksum(file: DatasetFile) -> Checksum | None:
     """Interpret OpenNeuro's snapshot ID, not arbitrary DatasetFile IDs."""
-    if metadata.get("directory") is not False or metadata.get("symlink"):
+    if file.directory is not False:
         return None
-    annexed = metadata.get("annexed")
-    if annexed is True:
+    if file.annexed is True:
         match = re.fullmatch(
             r"(MD5|SHA256)(E?)-s(0|[1-9][0-9]*)--([0-9a-fA-F]+)"
             r"((?:\.[a-zA-Z0-9_+-]+)*)",
@@ -518,7 +517,7 @@ def _openneuro_checksum(file: DatasetFile, metadata: dict[str, Any]) -> Checksum
             return digest.lower(), "md5"
         if backend == "SHA256" and len(digest) == 64:
             return digest.lower(), "sha256"
-    elif annexed is False and file.size is not None and file.size >= 0:
+    elif file.annexed is False and file.size is not None and file.size >= 0:
         # OpenNeuro reports ordinary symlinks with the link blob's OID but
         # size zero. GraphQL exposes no symlink flag, so only accept the
         # canonical empty blob at that size.
@@ -576,8 +575,8 @@ def _get_openneuro_metadata(
             f"Validation details: {sanitized_details}"
         ) from e
 
-    for file, metadata in zip(snapshot.files, raw["files"], strict=True):
-        if checksum := _openneuro_checksum(file, metadata):
+    for file in snapshot.files:
+        if checksum := _openneuro_checksum(file):
             file.checksum, file.checksum_algorithm = checksum
     return snapshot
 

@@ -4,12 +4,12 @@ Only the inner payload objects (snapshots, files) are modeled here.
 The outer GraphQL response envelope (`{"data": {"dataset": ...}}`) is
 traversed with plain dict access in the download module.
 
-OpenNeuro snapshot IDs and NEMAR manifests can both provide checksums.
+OpenNeuro snapshot file IDs and NEMAR manifests can both provide checksums.
 """
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 #: Supported snapshot and manifest checksum algorithms.
 #:
@@ -28,6 +28,9 @@ class DatasetFile(BaseModel):
     id: str
     checksum: str | None = None
     checksum_algorithm: ChecksumAlgorithm | None = None
+    # Currently only provided by OpenNeuro.
+    annexed: StrictBool | None = None
+    directory: StrictBool | None = None
 
 
 class Snapshot(BaseModel):
