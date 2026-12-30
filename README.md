@@ -152,9 +152,11 @@ multipart uploads and requires no Git or git-annex installation.
 By default (`verify_hash="auto"`), if a selected file of at least 1 GiB lacks a
 usable snapshot checksum, `openneuro-py` asks NEMAR for missing checksums.
 Snapshot checksums take precedence in this mode. If neither source supplies
-a usable checksum, a single-part S3 MD5 `ETag` is the fallback. Multipart
-ETags are not file hashes. Without a usable hash, verification is limited
-to the size check when enabled and the size is known.
+a usable checksum, the downloader looks for a single-part S3 MD5 `ETag`
+on the download response. It only sends a separate HEAD request when it
+needs that fallback to check an existing file of the expected size.
+Multipart ETags are not file hashes. Without a usable hash, verification
+is limited to the size check when enabled and the size is known.
 
 ```shell
 # Prefer NEMAR checksums regardless of size (verify_hash="nemar"):

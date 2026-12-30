@@ -25,6 +25,7 @@ import logging
 import re
 import shlex
 import string
+import tempfile
 import threading
 import time
 from collections.abc import (
@@ -97,6 +98,10 @@ class _RetryableError(Exception):
     ) -> None:
         self.retry_reason = retry_reason or RetryReason(reason=message or "Error")
         super().__init__(self.retry_reason.reason)
+
+
+class _JSONErrorResponse(_RetryableError):
+    """The response describes an error, not the requested file."""
 
 
 def _cooldown_key(url: str) -> tuple[str | None, int | None]:
@@ -179,11 +184,24 @@ class _ResumeState:
     require_full_get: bool = False
     # Remember which metadata request the server accepts across retries.
     probe_method: Literal["head", "range", "get"] = "head"
-    probe_complete: bool = False
     # A retry may refresh the checksum, but must not silently lose it.
     etag_md5: str | None = None
     # Bytes written by this run that are still part of the file.
     retained_bytes: int = 0
+    # Keep full replacements on the same filesystem for an atomic rename.
+    replacement_dir: tempfile.TemporaryDirectory[str] | None = None
+
+    def download_path(self, outfile: Path) -> Path:
+        """Resume a pending replacement rather than the original file."""
+        if self.replacement_dir is not None:
+            return Path(self.replacement_dir.name) / outfile.name
+        return outfile
+
+    def remember_etag(self, response: niquests.Response) -> None:
+        """Keep the last usable MD5 if a retry omits it or returns a multipart ETag."""
+        etag = (response.headers.get("etag") or "").strip('"')
+        if re.fullmatch(r"[0-9a-fA-F]{32}", etag):
+            self.etag_md5 = etag.lower()
 
 
 def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
@@ -668,11 +686,11 @@ async def _download_file(
     try:
         for attempt in range(max_retries + 1):
             try:
-                await _attempt_download(
+                num_bytes = await _attempt_download(
                     client=client,
                     url=url,
                     remote_file_size=remote_file_size,
-                    outfile=outfile,
+                    outfile=resume.download_path(outfile),
                     remote_path=remote_path,
                     verify_hash=verify_hash,
                     verify_size=verify_size,
@@ -686,11 +704,16 @@ async def _download_file(
                     overall_task=overall_task,
                     is_retry=attempt > 0,
                     resume=resume,
-                    stats=stats,
                     checksum=checksum,
                     checksum_algorithm=checksum_algorithm,
                     debug_hint=debug_hint,
                 )
+                if resume.replacement_dir is not None:
+                    resume.download_path(outfile).replace(outfile)
+                    resume.retained_bytes = 0
+                if num_bytes is not None:
+                    stats.n_files += 1
+                    stats.n_bytes += num_bytes
                 return
             except _RetryableError as err:
                 retry_reason = err.retry_reason
@@ -720,6 +743,12 @@ async def _download_file(
             level=logging.WARNING,
         )
         raise
+    finally:
+        if resume.replacement_dir is not None:
+            # A failed replacement leaves no resumable bytes on disk.
+            if resume.retained_bytes:
+                progress.update(overall_task, advance=-resume.retained_bytes)
+            resume.replacement_dir.cleanup()
 
 
 async def _attempt_download(
@@ -741,17 +770,15 @@ async def _attempt_download(
     overall_task: TaskID,
     is_retry: bool,
     resume: _ResumeState,
-    stats: _DownloadStats,
     checksum: str | None = None,
     checksum_algorithm: ChecksumAlgorithm | None = None,
     debug_hint: str | None = None,
-) -> None:
-    """Single download attempt (HEAD → local check → GET)."""
+) -> int | None:
+    """Return bytes downloaded across attempts, or None for a local skip."""
     hint = _resolve_hint(query_str=query_str, debug_hint=debug_hint)
-    if outfile.exists():
-        local_file_size = outfile.stat().st_size
-    else:
-        local_file_size = 0
+    exists = outfile.exists()
+    local_file_size = outfile.stat().st_size if exists else 0
+    complete = exists and local_file_size == remote_file_size
     partial = remote_file_size is not None and 0 < local_file_size < remote_file_size
     if partial and not is_retry:
         progress.update(overall_task, advance=local_file_size)
@@ -803,9 +830,19 @@ async def _attempt_download(
             raise error
         return response
 
-    # Phase 1: Probe once per file. After a rate-limited GET, repeating the
-    # probe could consume the only request allowed in the next window.
-    if not resume.probe_complete:
+    # Git blob hashing needs the size for its length prefix.
+    if (
+        checksum is None
+        or checksum_algorithm is None
+        or (checksum_algorithm == "git" and remote_file_size is None)
+    ):
+        checksum = None
+        checksum_algorithm = "md5"
+    use_etag = verify_hash and checksum is None
+
+    # Probe only when an ETag could let us skip a GET. Otherwise the data
+    # response itself supplies the ETag, including on retries and resumes.
+    if complete and use_etag and resume.etag_md5 is None:
         try:
             async with cooldown.slot(url, head_semaphore) as before_request:
                 if resume.probe_method == "head":
@@ -833,43 +870,19 @@ async def _attempt_download(
                         hint=hint,
                         url=url,
                     )
-                # Only single-part S3 ETags describe the contents' MD5.
-                # Keep the last usable one if a later probe omits it or
-                # returns a multipart digest ("<hash>-<parts>").
-                etag = (response.headers.get("etag") or "").strip('"')
-                if re.fullmatch(r"[0-9a-fA-F]{32}", etag):
-                    resume.etag_md5 = etag.lower()
-                resume.probe_complete = True
+                resume.remember_etag(response)
         except allowed_retry_exceptions as exc:
             raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
 
-    if (
-        checksum is not None
-        and checksum_algorithm is not None
-        # A git blob hash is defined over a length prefix, so without the size
-        # it cannot be computed; fall back to the ETag instead.
-        and not (checksum_algorithm == "git" and remote_file_size is None)
-    ):
-        remote_file_hash: str | None = checksum
-        hash_algorithm: ChecksumAlgorithm = checksum_algorithm
-    else:
-        # No usable snapshot or manifest checksum: try a single-part S3 ETag.
-        remote_file_hash = resume.etag_md5
-        hash_algorithm = "md5"
-
-    # Phase 2: Bound open files without occupying network slots during local I/O.
     request_headers: dict[str, str] = user_agent_header.copy()
     request_headers["Accept-Encoding"] = ""  # Disable compression
 
     mode: Literal["ab", "wb"] = "wb"
-    if (
-        outfile.exists()
-        and remote_file_size is not None
-        and local_file_size == remote_file_size
-    ):
+    if complete:
+        remote_file_hash = resume.etag_md5 if use_etag else checksum
         mismatch = False
         if verify_hash and remote_file_hash is not None:
-            hash_ = _make_hasher(hash_algorithm, size=remote_file_size)
+            hash_ = _make_hasher(checksum_algorithm, size=remote_file_size)
             async with verification_semaphore, aiofiles.open(outfile, "rb") as f:
                 while data := await f.read(65536):
                     hash_.update(data)
@@ -877,48 +890,34 @@ async def _attempt_download(
 
         if mismatch:
             desc = f"Re-downloading {outfile.name}: file hash mismatch."
-            # On a retry these bytes were streamed (and counted) by an earlier
-            # attempt of this run, so discarding them must uncount them too.
-            if is_retry:
-                progress.update(overall_task, advance=-local_file_size)
-            outfile.unlink()
-            local_file_size = 0
         else:
-            # Download complete, skip.
-            if not is_retry:
-                progress.update(overall_task, advance=remote_file_size or 0)
-            elif resume.retained_bytes:
+            if resume.retained_bytes:
                 # A previous GET wrote the entire file before a network error.
-                stats.n_files += 1
-                stats.n_bytes += resume.retained_bytes
-            return
+                return resume.retained_bytes
+            progress.update(overall_task, advance=local_file_size)
+            return None
     elif partial:
         desc = f"Resuming {outfile.name}"
         if not resume.require_full_get:
             request_headers["Range"] = f"bytes={local_file_size}-"
-    elif (
-        outfile.exists()
-        and remote_file_size is not None
-        and local_file_size > remote_file_size
-    ):
+    elif exists and remote_file_size is not None and local_file_size > remote_file_size:
         # Local file is larger than remote – overwrite.
         desc = f"Re-downloading {outfile.name}: file size mismatch."
-        if is_retry:
-            progress.update(overall_task, advance=-local_file_size)
-        outfile.unlink()
-        local_file_size = 0
-    elif outfile.exists() and remote_file_size is None:
+    elif exists and remote_file_size is None:
         # Remote size unknown – re-download to be safe.
         desc = f"Re-downloading {outfile.name}: remote file size unknown."
-        if is_retry:
-            progress.update(overall_task, advance=-local_file_size)
-        outfile.unlink()
-        local_file_size = 0
     else:
         # File doesn't exist locally, download entirely.
         desc = outfile.name
 
-    # Phase 3: GET request to download the file (re-acquires semaphore).
+    if exists and not partial and resume.retained_bytes:
+        # Only discard bytes written and counted by this run.
+        progress.update(overall_task, advance=-local_file_size)
+        outfile.unlink()
+        resume.retained_bytes = 0
+        local_file_size = 0
+
+    # Download under the network limit, separate from local verification.
     try:
         async with cooldown.slot(url, semaphore) as before_request:
             response = await get(request_headers)
@@ -960,8 +959,15 @@ async def _attempt_download(
                             f"{response.headers.get('Content-Range')!r} "
                             f"(HTTP {response.status_code})"
                         )
+                elif local_file_size > 0 and resume.replacement_dir is None:
+                    # Protect existing bytes, not empty placeholders left by a timeout.
+                    resume.replacement_dir = tempfile.TemporaryDirectory(
+                        dir=outfile.parent
+                    )
+                    outfile = resume.download_path(outfile)
+                    local_file_size = 0
 
-                num_bytes = await _retrieve_and_write_to_disk(
+                return await _retrieve_and_write_to_disk(
                     response=response,
                     outfile=outfile,
                     remote_path=remote_path,
@@ -970,21 +976,17 @@ async def _attempt_download(
                     desc=desc,
                     local_file_size=local_file_size,
                     remote_file_size=remote_file_size,
-                    remote_file_hash=remote_file_hash,
+                    remote_file_hash=checksum,
                     verify_hash=verify_hash,
                     verify_size=verify_size,
                     progress=progress,
                     overall_task=overall_task,
-                    hash_algorithm=hash_algorithm,
+                    hash_algorithm=checksum_algorithm,
                 )
             finally:
                 await response.close()
     except allowed_retry_exceptions as exc:
         raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
-
-    # The GET completed without raising, so this file was really downloaded.
-    stats.n_files += 1
-    stats.n_bytes += num_bytes
 
 
 _JSON_ERROR_LIMIT = 200
@@ -997,7 +999,7 @@ def _check_json_error(data: bytes, remote_path: str) -> None:
     except (UnicodeDecodeError, json.JSONDecodeError):
         return
     if isinstance(payload, dict) and list(payload) == ["error"]:
-        raise _RetryableError(
+        raise _JSONErrorResponse(
             f"Error downloading {remote_path}: got JSON error response: {payload}"
         )
 
@@ -1007,10 +1009,16 @@ async def _read_restart_prefix(
 ) -> bytes:
     """Keep the old file until a restart outgrows a JSON error or is complete."""
     pending = b""
-    async for chunk in chunks:
-        pending += chunk
-        if len(pending) >= _JSON_ERROR_LIMIT:
-            return pending
+    try:
+        async for chunk in chunks:
+            pending += chunk
+            if len(pending) >= _JSON_ERROR_LIMIT:
+                return pending
+    except allowed_retry_exceptions:
+        # Report a complete error even if the stream subsequently timed out.
+        if expected_size is not None:
+            _check_json_error(pending, remote_path)
+        raise
     if not pending:
         raise _RetryableError(f"Empty response when restarting {remote_path}")
     # Like for fresh downloads, the JSON error check is tied to size
@@ -1044,6 +1052,22 @@ async def _retrieve_and_write_to_disk(
     hash_algorithm: ChecksumAlgorithm = "md5",
 ) -> int:
     """Return bytes retained from this and earlier attempts of the same run."""
+    restarting = mode == "wb" and local_file_size > 0
+    chunks = aiter(await response.iter_content())
+    prefix = b""
+    if restarting:
+        prefix = await _read_restart_prefix(
+            chunks,
+            remote_path=remote_path,
+            expected_size=remote_file_size if verify_size else None,
+        )
+
+    # A rejected restart must not change the checksum of the retained prefix.
+    previous_etag = resume.etag_md5
+    if verify_hash and remote_file_hash is None:
+        resume.remember_etag(response)
+        remote_file_hash = resume.etag_md5
+
     hash = (
         _make_hasher(hash_algorithm, size=remote_file_size)
         if verify_hash and remote_file_hash is not None
@@ -1061,16 +1085,7 @@ async def _retrieve_and_write_to_disk(
                     break
                 hash.update(data)
 
-    restarting = mode == "wb" and local_file_size > 0
-    chunks = aiter(await response.iter_content())
-    prefix = b""
-    if restarting:
-        prefix = await _read_restart_prefix(
-            chunks,
-            remote_path=remote_path,
-            expected_size=remote_file_size if verify_size else None,
-        )
-
+    stream_error = None
     async with aiofiles.open(outfile, mode=mode) as f:
         if mode == "wb":
             resume.retained_bytes = 0
@@ -1101,38 +1116,56 @@ async def _retrieve_and_write_to_disk(
                 resume.retained_bytes += len(chunk)
                 if hash is not None:
                     hash.update(chunk)
+        except allowed_retry_exceptions as exc:
+            # Flush and check for a JSON error before a retry can reuse these bytes.
+            stream_error = exc
         finally:
             progress.remove_task(file_task)
 
     def discard_response() -> None:
-        # Refresh the probe on retry, but keep the last usable ETag.
-        resume.probe_complete = False
         resume.retained_bytes = 0
         progress.update(overall_task, advance=-outfile.stat().st_size)
         outfile.unlink()
 
-    # Closing the file above also flushed its contents.
     if verify_size:
         local_file_size = outfile.stat().st_size
-        # Never resume from a JSON error, even if it looks like a short file.
         if not restarting and local_file_size < _JSON_ERROR_LIMIT:
             try:
                 _check_json_error(outfile.read_bytes(), remote_path)
             except OSError:
                 pass
-            except _RetryableError:
+            except _JSONErrorResponse:
+                # The ETag describes the error payload, not the file.
+                resume.etag_md5 = previous_etag
                 discard_response()
                 raise
 
-        if remote_file_size is not None and local_file_size != remote_file_size:
-            # Only a nonempty prefix can be resumed.
-            if local_file_size == 0 or local_file_size > remote_file_size:
-                discard_response()
-            raise _RetryableError(
-                f"Size mismatch for {remote_path}: expected "
-                f"{remote_file_size} bytes, but downloaded "
-                f"{local_file_size} bytes"
-            )
+    if stream_error is not None:
+        raise stream_error
+
+    if (
+        resume.replacement_dir is not None
+        and not resume.retained_bytes
+        and remote_file_size is None
+        and hash is None
+    ):
+        # Without a size or checksum, an empty body cannot confirm a replacement.
+        discard_response()
+        raise _RetryableError(f"Empty response when replacing {remote_path}")
+
+    if (
+        verify_size
+        and remote_file_size is not None
+        and local_file_size != remote_file_size
+    ):
+        # Only a nonempty prefix can be resumed.
+        if local_file_size == 0 or local_file_size > remote_file_size:
+            discard_response()
+        raise _RetryableError(
+            f"Size mismatch for {remote_path}: expected "
+            f"{remote_file_size} bytes, but downloaded "
+            f"{local_file_size} bytes"
+        )
 
     if hash is not None:
         got = hash.hexdigest()
@@ -1232,8 +1265,7 @@ async def _download_files(
     # Semaphore (counter) to limit maximum number of concurrent download
     # coroutines.
     semaphore = asyncio.Semaphore(max_concurrent_downloads)
-    # HEAD requests use a separate, higher-limit semaphore so they complete
-    # quickly without blocking file downloads.
+    # Fallback ETag probes have their own limit so they don't block downloads.
     head_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_HEAD_REQUESTS)
     verification_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_FILE_VERIFICATIONS)
     cooldown = _HostCooldown()
