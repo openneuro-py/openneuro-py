@@ -915,7 +915,6 @@ async def _attempt_download(
         progress.update(overall_task, advance=-local_file_size)
         outfile.unlink()
         resume.retained_bytes = 0
-        exists = False
         local_file_size = 0
 
     # Download under the network limit, separate from local verification.
@@ -961,8 +960,8 @@ async def _attempt_download(
                             f"{response.headers.get('Content-Range')!r} "
                             f"(HTTP {response.status_code})"
                         )
-                elif exists and resume.replacement_dir is None:
-                    # Keep the original until the replacement passes verification.
+                elif local_file_size > 0 and resume.replacement_dir is None:
+                    # Protect existing bytes, not empty placeholders left by a timeout.
                     resume.replacement_dir = tempfile.TemporaryDirectory(
                         dir=outfile.parent
                     )
@@ -1017,10 +1016,16 @@ async def _read_restart_prefix(
 ) -> bytes:
     """Keep the old file until a restart outgrows a JSON error or is complete."""
     pending = b""
-    async for chunk in chunks:
-        pending += chunk
-        if len(pending) >= _JSON_ERROR_LIMIT:
-            return pending
+    try:
+        async for chunk in chunks:
+            pending += chunk
+            if len(pending) >= _JSON_ERROR_LIMIT:
+                return pending
+    except allowed_retry_exceptions:
+        # A complete error before a timeout must roll back its ETag too.
+        if expected_size is not None:
+            _check_json_error(pending, remote_path)
+        raise
     if not pending:
         raise _RetryableError(f"Empty response when restarting {remote_path}")
     # Like for fresh downloads, the JSON error check is tied to size
@@ -1081,6 +1086,7 @@ async def _retrieve_and_write_to_disk(
             expected_size=remote_file_size if verify_size else None,
         )
 
+    stream_error = None
     async with aiofiles.open(outfile, mode=mode) as f:
         if mode == "wb":
             resume.retained_bytes = 0
@@ -1111,6 +1117,9 @@ async def _retrieve_and_write_to_disk(
                 resume.retained_bytes += len(chunk)
                 if hash is not None:
                     hash.update(chunk)
+        except allowed_retry_exceptions as exc:
+            # Flush and check for a JSON error before a retry can reuse these bytes.
+            stream_error = exc
         finally:
             progress.remove_task(file_task)
 
@@ -1119,7 +1128,20 @@ async def _retrieve_and_write_to_disk(
         progress.update(overall_task, advance=-outfile.stat().st_size)
         outfile.unlink()
 
-    # Closing the file above also flushed its contents.
+    if verify_size:
+        local_file_size = outfile.stat().st_size
+        if not restarting and local_file_size < _JSON_ERROR_LIMIT:
+            try:
+                _check_json_error(outfile.read_bytes(), remote_path)
+            except OSError:
+                pass
+            except _JSONErrorResponse:
+                discard_response()
+                raise
+
+    if stream_error is not None:
+        raise stream_error
+
     if (
         resume.replacement_dir is not None
         and not resume.retained_bytes
@@ -1130,27 +1152,19 @@ async def _retrieve_and_write_to_disk(
         discard_response()
         raise _RetryableError(f"Empty response when replacing {remote_path}")
 
-    if verify_size:
-        local_file_size = outfile.stat().st_size
-        # Never resume from a JSON error, even if it looks like a short file.
-        if not restarting and local_file_size < _JSON_ERROR_LIMIT:
-            try:
-                _check_json_error(outfile.read_bytes(), remote_path)
-            except OSError:
-                pass
-            except _RetryableError:
-                discard_response()
-                raise
-
-        if remote_file_size is not None and local_file_size != remote_file_size:
-            # Only a nonempty prefix can be resumed.
-            if local_file_size == 0 or local_file_size > remote_file_size:
-                discard_response()
-            raise _RetryableError(
-                f"Size mismatch for {remote_path}: expected "
-                f"{remote_file_size} bytes, but downloaded "
-                f"{local_file_size} bytes"
-            )
+    if (
+        verify_size
+        and remote_file_size is not None
+        and local_file_size != remote_file_size
+    ):
+        # Only a nonempty prefix can be resumed.
+        if local_file_size == 0 or local_file_size > remote_file_size:
+            discard_response()
+        raise _RetryableError(
+            f"Size mismatch for {remote_path}: expected "
+            f"{remote_file_size} bytes, but downloaded "
+            f"{local_file_size} bytes"
+        )
 
     if hash is not None:
         got = hash.hexdigest()

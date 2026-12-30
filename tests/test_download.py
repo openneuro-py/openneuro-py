@@ -816,6 +816,20 @@ def test_empty_replacement(tmp_path, size):
         assert target.read_bytes() == b""
 
 
+def test_repeat_empty_download_without_metadata(tmp_path):
+    """An empty response can safely replace an already empty file."""
+    file = _snapshot_file("unknown", annexed=True, size=None)
+    client = _make_dataset_client(bodies={"file": b""})
+    for _ in range(2):
+        failures, _ = _run_download_files(
+            tmp_path, client, [file], verify_hash=True, max_retries=0
+        )
+        assert not failures
+        assert (tmp_path / "file").read_bytes() == b""
+    client.head.assert_not_awaited()
+    assert client.get.await_count == 2
+
+
 def test_resume_replacement(tmp_path):
     """Resume the new bytes, not the original, after a short replacement GET."""
     file = _snapshot_file(_BLOB, annexed=False)
@@ -1159,7 +1173,8 @@ def test_hash_mismatch_retry(
     "existing, body",
     [(None, b"hello"), (b"he", b"hello"), (b"wrong", b"hello"), (b"wrong", b"other")],
 )
-def test_json_error_etag_does_not_replace_file_etag(tmp_path, existing, body):
+@pytest.mark.parametrize("timeout", [False, True])
+def test_json_error_etag_does_not_replace_file_etag(tmp_path, existing, body, timeout):
     """An error's MD5 is neither a file checksum nor a reason to forget one."""
     file = _snapshot_file("unknown", annexed=True)
     target = tmp_path / "file"
@@ -1167,7 +1182,7 @@ def test_json_error_etag_does_not_replace_file_etag(tmp_path, existing, body):
         target.write_bytes(existing)
     client = _make_dataset_client(bodies={}, etag=_MD5)
     error = b'{"error":"busy"}'
-    first = _mock_response(error)
+    first = _mock_response(error, niquests.ReadTimeout() if timeout else b"")
     first.headers = {"etag": hashlib.md5(error).hexdigest()}
     last = _mock_response(body)
     first.status_code = last.status_code = 200
@@ -1182,6 +1197,39 @@ def test_json_error_etag_does_not_replace_file_etag(tmp_path, existing, body):
     else:
         assert not failures
         assert target.read_bytes() == body
+
+
+@pytest.mark.parametrize("existing", [None, b"original content"])
+@pytest.mark.parametrize("max_retries", [0, 1])
+def test_interrupted_json_error_matches_size(tmp_path, existing, max_retries):
+    """Even a matching size and ETag must not make an error body a valid file."""
+    error = b'{"error":"busy"}'
+    body = b"x" * len(error)
+    file = _snapshot_file("unknown", annexed=True, size=len(error))
+    target = tmp_path / "file"
+    if existing is not None:
+        target.write_bytes(existing)
+    client = _make_dataset_client(bodies={}, etag=hashlib.md5(body).hexdigest())
+    first = _mock_response(error[:5], error[5:], niquests.ReadTimeout())
+    first.headers = {"etag": hashlib.md5(error).hexdigest()}
+    last = _mock_response(body)
+    first.status_code = last.status_code = 200
+    first.ok = last.ok = True
+    client.get = AsyncMock(side_effect=[first, last])
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(
+            tmp_path, client, [file], verify_hash=True, max_retries=max_retries
+        )
+    assert client.get.await_count == 1 + max_retries
+    if max_retries:
+        assert not failures
+        assert target.read_bytes() == body
+        assert stats.n_bytes == progress.tasks[0].completed == len(body)
+    else:
+        assert "JSON error response" in failures[0][1].reason
+        assert (target.read_bytes() if target.exists() else None) == existing
+        assert stats.n_bytes == progress.tasks[0].completed == 0
 
 
 def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
@@ -2264,6 +2312,29 @@ def test_resume_after_premature_eof(tmp_path: Path, prefix: bytes, ending: bytes
     else:
         assert "Hash mismatch" in failures[0][1].reason
         assert not target.exists()
+
+
+def test_empty_placeholder_keeps_retry_bytes(tmp_path):
+    """An empty first attempt must not turn a retry into a staged replacement."""
+    file = _snapshot_file(_BLOB, annexed=False)
+    client = _make_dataset_client(bodies={})
+    empty = _mock_response(niquests.ReadTimeout())
+    partial = _mock_response(b"he", niquests.ReadTimeout())
+    last = _mock_response(b"llo")
+    empty.status_code = partial.status_code = 200
+    last.status_code = 206
+    last.headers = {"Content-Range": "bytes 2-4/5"}
+    empty.ok = partial.ok = last.ok = True
+    client.get = AsyncMock(side_effect=[empty, partial, last])
+    failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=True)
+    assert "Request timed out" in failures[0][1].reason
+    assert (tmp_path / "file").read_bytes() == b"he"
+
+    failures, stats = _run_download_files(tmp_path, client, [file], verify_hash=True)
+    assert not failures
+    assert client.get.await_args.kwargs["headers"]["Range"] == "bytes=2-"
+    assert stats.n_bytes == 3
+    assert (tmp_path / "file").read_bytes() == b"hello"
 
 
 @pytest.mark.parametrize("prefix", [b"", b"he"])
