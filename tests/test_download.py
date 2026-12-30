@@ -543,6 +543,33 @@ def test_bidsignore_always_downloaded(tmp_path: Path):
     assert ".bidsignore" in selected(exclude=["**/.*"])
 
 
+def _mock_response(
+    *chunks: bytes | Exception,
+    status: int = 200,
+    etag: str | None = None,
+    content_range: str | None = None,
+) -> AsyncMock:
+    """Stream chunks in order, raising any supplied exception mid-response."""
+    headers = {}
+    if etag is not None:
+        headers["etag"] = etag
+    if content_range is not None:
+        headers["Content-Range"] = content_range
+    response = AsyncMock(status_code=status, ok=status < 400, headers=headers)
+
+    async def iter_content(chunk_size=-1, decode_unicode=False):
+        async def gen():
+            for chunk in chunks:
+                if isinstance(chunk, Exception):
+                    raise chunk
+                yield chunk
+
+        return gen()
+
+    response.iter_content = iter_content
+    return response
+
+
 def _make_dataset_client(
     *,
     bodies: dict[str, bytes],
@@ -556,37 +583,16 @@ def _make_dataset_client(
     """
     get_status = get_status or {}
 
-    def _key(url: str) -> str:
-        return next((name for name in bodies if url.endswith(name)), "")
+    quoted_etag = f'"{etag}"' if etag else None
 
     async def head(url, *, headers=None, timeout=None):
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.ok = True
-        resp.headers = {"etag": f'"{etag}"'} if etag else {}
-        return resp
-
-    class _FakeStream:
-        def __init__(self, body: bytes, status: int):
-            self.headers = {"etag": f'"{etag}"'} if etag else {}
-            self.status_code = status
-            self.ok = status < 400
-            self._body = body
-
-        async def iter_content(self, chunk_size=-1, decode_unicode=False):
-            body = self._body
-
-            async def gen():
-                yield body
-
-            return gen()
-
-        async def close(self):
-            pass
+        return _mock_response(etag=quoted_etag)
 
     async def get(url, *, headers=None, timeout=None, stream=None, hooks=None):
-        name = _key(url)
-        return _FakeStream(bodies.get(name, b""), get_status.get(name, 200))
+        name = next((name for name in bodies if url.endswith(name)), "")
+        return _mock_response(
+            bodies.get(name, b""), status=get_status.get(name, 200), etag=quoted_etag
+        )
 
     client = AsyncMock()
     client.head = AsyncMock(wraps=head)
@@ -597,18 +603,16 @@ def _make_dataset_client(
     return client
 
 
+def _requested_ranges(client):
+    """Return one entry per GET, including None for full downloads."""
+    return [call.kwargs["headers"].get("Range") for call in client.get.await_args_list]
+
+
 def _run_download_files(tmp_path: Path, client, files, **kwargs):
     """Drive the real `_download_files` against a fake session."""
-
-    class _Session:
-        async def __aenter__(self):
-            return client
-
-        async def __aexit__(self, *exc_info):
-            return False
-
     stats = _download._DownloadStats()
-    with patch.object(_download.niquests, "AsyncSession", lambda **kw: _Session()):
+    with patch.object(_download.niquests, "AsyncSession") as session:
+        session.return_value.__aenter__.return_value = client
         failures = asyncio.run(
             _download._download_files(
                 target_dir=tmp_path,
@@ -731,11 +735,9 @@ def test_snapshot_local_bytes(tmp_path, existing):
     client = _make_dataset_client(bodies={"file": b"hello"})
     client.head.return_value = MagicMock(status_code=503, headers={})
     if len(existing) == 2:
-        response = _mock_response(b"llo")
-        response.status_code = 206
-        response.ok = True
-        response.headers = {"Content-Range": "bytes 2-4/5"}
-        client.get = AsyncMock(return_value=response)
+        client.get.return_value = _mock_response(
+            b"llo", status=206, content_range="bytes 2-4/5"
+        )
     failures, stats = _run_download_files(
         tmp_path, client, [file], verify_hash=True, max_retries=0
     )
@@ -743,10 +745,7 @@ def test_snapshot_local_bytes(tmp_path, existing):
     if existing == b"hello":
         client.get.assert_not_awaited()
     else:
-        client.get.assert_awaited_once()
-        assert client.get.await_args.kwargs["headers"].get("Range") == (
-            "bytes=2-" if len(existing) == 2 else None
-        )
+        assert _requested_ranges(client) == ["bytes=2-" if len(existing) == 2 else None]
     if existing == b"HE":
         assert "Hash mismatch" in failures[0][1].reason
         assert not target.exists()
@@ -779,10 +778,7 @@ def test_failed_replacement_preserves_file(
     target = tmp_path / "file"
     target.write_bytes(existing)
     client = _make_dataset_client(bodies={})
-    response = _mock_response(*chunks)
-    response.status_code = status
-    response.ok = status == 200
-    client.get = AsyncMock(return_value=response)
+    client.get.return_value = _mock_response(*chunks, status=status)
     progress = Progress(disable=True)
     with patch.object(_download, "_make_progress", return_value=progress):
         failures, stats = _run_download_files(
@@ -836,18 +832,14 @@ def test_resume_replacement(tmp_path):
     target = tmp_path / "file"
     target.write_bytes(b"wrong")
     client = _make_dataset_client(bodies={})
-    first = _mock_response(b"he")
-    first.status_code = 200
-    last = _mock_response(b"llo")
-    last.status_code = 206
-    last.headers = {"Content-Range": "bytes 2-4/5"}
-    first.ok = last.ok = True
 
     async def get(url, *, headers, **kwargs):
         assert target.read_bytes() == b"wrong"
-        return last if headers.get("Range") == "bytes=2-" else first
+        if headers.get("Range") == "bytes=2-":
+            return _mock_response(b"llo", status=206, content_range="bytes 2-4/5")
+        return _mock_response(b"he")
 
-    client.get = AsyncMock(side_effect=get)
+    client.get.side_effect = get
     progress = Progress(disable=True)
     with patch.object(_download, "_make_progress", return_value=progress):
         failures, stats = _run_download_files(
@@ -932,10 +924,11 @@ def test_snapshot_verification_disabled(tmp_path, key):
     file = _snapshot_file(key, annexed=False)
     client = _make_dataset_client(bodies={"file": b"HELLO"}, etag=_MD5)
     with patch.object(_download, "_make_hasher") as hasher:
-        failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=False)
-        assert not failures
-        failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=False)
-        assert not failures
+        for _ in range(2):
+            failures, _ = _run_download_files(
+                tmp_path, client, [file], verify_hash=False
+            )
+            assert not failures
     client.head.assert_not_awaited()
     client.get.assert_awaited_once()
     hasher.assert_not_called()
@@ -1146,12 +1139,10 @@ def test_hash_mismatch_retry(
         filename=target.name, urls=["https://example.org/test.bin"], size=5, id="test"
     )
     client = _make_dataset_client(bodies={})
-    responses = [_mock_response(first_body), _mock_response(retry_body)]
-    for response, etag in zip(responses, (_MD5, retry_etag), strict=True):
-        response.headers = {"etag": f'"{etag}"'} if etag else {}
-        response.status_code = 200
-        response.ok = True
-    client.get = AsyncMock(side_effect=responses)
+    client.get.side_effect = [
+        _mock_response(first_body, etag=f'"{_MD5}"'),
+        _mock_response(retry_body, etag=f'"{retry_etag}"' if retry_etag else None),
+    ]
     failures, stats = _run_download_files(
         tmp_path, client, [file], verify_hash=True, max_retries=1
     )
@@ -1182,12 +1173,11 @@ def test_json_error_etag_does_not_replace_file_etag(tmp_path, existing, body, ti
         target.write_bytes(existing)
     client = _make_dataset_client(bodies={}, etag=_MD5)
     error = b'{"error":"busy"}'
-    first = _mock_response(error, niquests.ReadTimeout() if timeout else b"")
-    first.headers = {"etag": hashlib.md5(error).hexdigest()}
-    last = _mock_response(body)
-    first.status_code = last.status_code = 200
-    first.ok = last.ok = True
-    client.get = AsyncMock(side_effect=[first, last])
+    ending = niquests.ReadTimeout() if timeout else b""
+    client.get.side_effect = [
+        _mock_response(error, ending, etag=hashlib.md5(error).hexdigest()),
+        _mock_response(body),
+    ]
     failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=True)
     assert client.get.await_count == 2
     if body != b"hello":
@@ -1210,12 +1200,15 @@ def test_interrupted_json_error_matches_size(tmp_path, existing, max_retries):
     if existing is not None:
         target.write_bytes(existing)
     client = _make_dataset_client(bodies={}, etag=hashlib.md5(body).hexdigest())
-    first = _mock_response(error[:5], error[5:], niquests.ReadTimeout())
-    first.headers = {"etag": hashlib.md5(error).hexdigest()}
-    last = _mock_response(body)
-    first.status_code = last.status_code = 200
-    first.ok = last.ok = True
-    client.get = AsyncMock(side_effect=[first, last])
+    client.get.side_effect = [
+        _mock_response(
+            error[:5],
+            error[5:],
+            niquests.ReadTimeout(),
+            etag=hashlib.md5(error).hexdigest(),
+        ),
+        _mock_response(body),
+    ]
     progress = Progress(disable=True)
     with patch.object(_download, "_make_progress", return_value=progress):
         failures, stats = _run_download_files(
@@ -1639,21 +1632,7 @@ def _make_fake_client(
     fail_head_status_code: int | None = None,
     fail_head_headers: dict[str, str] | None = None,
 ):
-    """Create a mock `niquests.AsyncSession` for download tests.
-
-    Parameters
-    ----------
-    file_content
-        Bytes the fake GET response will yield.
-    fail_head_n_times
-        Number of initial HEAD requests that fail before succeeding.
-    fail_head_status_code
-        If set, failing HEAD requests return this HTTP status code instead
-        of raising `niquests.ReadTimeout`.
-    fail_head_headers
-        Headers of the failing HEAD responses (e.g. `Retry-After`).
-
-    """
+    """Serve the same file at any URL, optionally failing initial HEADs."""
     head_call_count = 0
     etag = f'"{hashlib.md5(file_content).hexdigest()}"'
 
@@ -1661,37 +1640,18 @@ def _make_fake_client(
         nonlocal head_call_count
         head_call_count += 1
         if head_call_count <= fail_head_n_times:
-            if fail_head_status_code is not None:
-                resp = MagicMock()
-                resp.url = url
-                resp.status_code = fail_head_status_code
-                resp.ok = fail_head_status_code < 400
-                resp.headers = fail_head_headers or {}
-                return resp
-            raise niquests.ReadTimeout("simulated timeout")
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.ok = True
-        resp.headers = {"etag": etag}
-        return resp
-
-    class _FakeStream:
-        def __init__(self):
-            self.ok = True
-            self.status_code = 200
-            self.headers = {"etag": etag}
-
-        async def iter_content(self, chunk_size=-1, decode_unicode=False):
-            async def gen():
-                yield file_content
-
-            return gen()
-
-        async def close(self):
-            pass
+            if fail_head_status_code is None:
+                raise niquests.ReadTimeout("simulated timeout")
+            return MagicMock(
+                url=url,
+                status_code=fail_head_status_code,
+                ok=fail_head_status_code < 400,
+                headers=fail_head_headers or {},
+            )
+        return _mock_response(etag=etag)
 
     async def get(url, *, headers=None, timeout=None, stream=None, hooks=None):
-        return _FakeStream()
+        return _mock_response(file_content, etag=etag)
 
     client = AsyncMock()
     client.head = head
@@ -2191,25 +2151,6 @@ def test_fallback_get_respects_host_cooldown(tmp_path: Path, resume: bool):
     assert target.read_bytes() == body
 
 
-# -- _retrieve_and_write_to_disk with remote_file_size=None --
-
-
-def _mock_response(*chunks: bytes | Exception) -> AsyncMock:
-    response = AsyncMock(headers={})
-
-    async def iter_content(chunk_size=-1, decode_unicode=False):
-        async def gen():
-            for chunk in chunks:
-                if isinstance(chunk, Exception):
-                    raise chunk
-                yield chunk
-
-        return gen()
-
-    response.iter_content = iter_content
-    return response
-
-
 @pytest.mark.parametrize(
     ("status", "content_range", "expected_ranges"),
     [
@@ -2243,11 +2184,12 @@ def test_resume_range_response(
         id="test",
     )
     ranges = []
-    first = _mock_response(body if status == 200 else body[2:])
-    first.status_code = status
-    first.ok = status < 400
-    first.headers = {"Content-Range": content_range} if content_range else {}
-    first.headers["etag"] = _MD5
+    first = _mock_response(
+        body if status == 200 else body[2:],
+        status=status,
+        content_range=content_range,
+        etag=_MD5,
+    )
     full_get = client.get
 
     async def get(url, *, headers, **kwargs):
@@ -2287,24 +2229,21 @@ def test_resume_after_premature_eof(tmp_path: Path, prefix: bytes, ending: bytes
     target = tmp_path / file.filename
     if prefix:
         target.write_bytes(prefix)
-    first = _mock_response(b"hell"[len(prefix) :])
-    first.status_code = 206 if prefix else 200
-    first.headers = {"Content-Range": "bytes 2-4/5"} if prefix else {}
-    last = _mock_response(ending)
-    last.status_code = 206
-    last.headers = {"Content-Range": "bytes 4-4/5"}
-    first.ok = last.ok = True
-    first.headers["etag"] = _MD5
     client = _make_dataset_client(bodies={})
-    client.get = AsyncMock(side_effect=[first, last])
+    client.get.side_effect = [
+        _mock_response(
+            b"hell"[len(prefix) :],
+            status=206 if prefix else 200,
+            content_range="bytes 2-4/5" if prefix else None,
+            etag=_MD5,
+        ),
+        _mock_response(ending, status=206, content_range="bytes 4-4/5"),
+    ]
 
     failures, stats = _run_download_files(tmp_path, client, [file], verify_hash=True)
 
     client.head.assert_not_awaited()
-    ranges = [
-        call.kwargs["headers"].get("Range") for call in client.get.await_args_list
-    ]
-    assert ranges == ["bytes=2-" if prefix else None, "bytes=4-"]
+    assert _requested_ranges(client) == ["bytes=2-" if prefix else None, "bytes=4-"]
     if ending == b"o":
         assert not failures
         assert (stats.n_files, stats.n_bytes) == (1, 5 - len(prefix))
@@ -2318,21 +2257,18 @@ def test_empty_placeholder_keeps_retry_bytes(tmp_path):
     """An empty first attempt must not turn a retry into a staged replacement."""
     file = _snapshot_file(_BLOB, annexed=False)
     client = _make_dataset_client(bodies={})
-    empty = _mock_response(niquests.ReadTimeout())
-    partial = _mock_response(b"he", niquests.ReadTimeout())
-    last = _mock_response(b"llo")
-    empty.status_code = partial.status_code = 200
-    last.status_code = 206
-    last.headers = {"Content-Range": "bytes 2-4/5"}
-    empty.ok = partial.ok = last.ok = True
-    client.get = AsyncMock(side_effect=[empty, partial, last])
+    client.get.side_effect = [
+        _mock_response(niquests.ReadTimeout()),
+        _mock_response(b"he", niquests.ReadTimeout()),
+        _mock_response(b"llo", status=206, content_range="bytes 2-4/5"),
+    ]
     failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=True)
     assert "Request timed out" in failures[0][1].reason
     assert (tmp_path / "file").read_bytes() == b"he"
 
     failures, stats = _run_download_files(tmp_path, client, [file], verify_hash=True)
     assert not failures
-    assert client.get.await_args.kwargs["headers"]["Range"] == "bytes=2-"
+    assert _requested_ranges(client) == [None, None, "bytes=2-"]
     assert stats.n_bytes == 3
     assert (tmp_path / "file").read_bytes() == b"hello"
 
@@ -2343,10 +2279,7 @@ def test_resume_after_get_timeout(tmp_path: Path, prefix: bytes):
     target = tmp_path / "test.txt"
     target.write_bytes(prefix)
     client = _make_dataset_client(bodies={})
-    response = _mock_response(b"hello")
-    response.status_code = 200
-    response.ok = True
-    client.get = AsyncMock(side_effect=[niquests.ReadTimeout(), response])
+    client.get.side_effect = [niquests.ReadTimeout(), _mock_response(b"hello")]
     file = DatasetFile(
         filename=target.name, urls=["https://example.org/test.txt"], size=5, id="test"
     )
@@ -2356,9 +2289,7 @@ def test_resume_after_get_timeout(tmp_path: Path, prefix: bytes):
 
     assert not failures
     client.head.assert_not_awaited()
-    assert client.get.await_count == 2
-    for call in client.get.await_args_list:
-        assert call.kwargs["headers"].get("Range") == ("bytes=2-" if prefix else None)
+    assert _requested_ranges(client) == ["bytes=2-" if prefix else None] * 2
     assert target.read_bytes() == b"hello"
     assert progress.tasks[0].completed == 5
 
@@ -2368,11 +2299,8 @@ def test_resume_full_get_fallback_fails(tmp_path: Path):
     target = tmp_path / "test.txt"
     target.write_bytes(b"he")
     client = _make_dataset_client(bodies={target.name: b"bad"})
-    response = _mock_response(b"bad")
-    response.status_code = 206
-    response.ok = True
-    response.headers = {"Content-Range": "bytes 0-2/5"}
-    client.get = AsyncMock(return_value=response)
+    response = _mock_response(b"bad", status=206, content_range="bytes 0-2/5")
+    client.get.return_value = response
     file = DatasetFile(
         filename=target.name, urls=["https://example.org/test.txt"], size=5, id="test"
     )
@@ -2380,8 +2308,7 @@ def test_resume_full_get_fallback_fails(tmp_path: Path):
     assert len(failures) == 1
     assert "Content-Range" in failures[0][1].reason
     assert target.read_bytes() == b"he"
-    ranges = [c.kwargs["headers"].get("Range") for c in client.get.await_args_list]
-    assert ranges == ["bytes=2-", None]
+    assert _requested_ranges(client) == ["bytes=2-", None]
     assert response.close.await_count == 2
 
 
@@ -2398,50 +2325,32 @@ def test_resume_ignores_json_error_prefix(tmp_path: Path, ending: bytes | Except
     file = DatasetFile(
         filename=target.name, urls=["https://example.org/test.txt"], size=100, id="test"
     )
-    client = _make_dataset_client(bodies={target.name: body})
-    ranges = []
-
-    async def get(url, *, headers, **kwargs):
-        requested = headers.get("Range")
-        ranges.append(requested)
-        if len(ranges) == 1:
-            response = _mock_response(b'{"error": "an unknown error ', ending)
-            response.status_code = 200
-            error = b'{"error": "an unknown error occurred accessing this file"}'
-            response.headers = {"etag": hashlib.md5(error).hexdigest()}
-        else:
-            offset = int(requested[6:-1]) if requested else 0
-            response = _mock_response(body[offset:])
-            response.status_code = 206 if requested else 200
-            response.headers = {"Content-Range": f"bytes {offset}-99/100"}
-        response.ok = True
-        return response
-
-    client.get = get
+    client = _make_dataset_client(bodies={})
+    prefix = b'{"error": "an unknown error '
+    error = prefix + b'occurred accessing this file"}'
+    client.get.side_effect = [
+        _mock_response(prefix, ending, etag=hashlib.md5(error).hexdigest()),
+        _mock_response(body[90:], status=206, content_range="bytes 90-99/100"),
+    ]
     progress = Progress(disable=True)
     with patch.object(_download, "_make_progress", return_value=progress):
         failures, _ = _run_download_files(tmp_path, client, [file], verify_hash=True)
 
     assert not failures
     assert target.read_bytes() == body
-    assert ranges == ["bytes=90-", "bytes=90-"]
+    assert _requested_ranges(client) == ["bytes=90-", "bytes=90-"]
     assert progress.tasks[0].completed == len(body)
 
 
 def test_rejected_restart_keeps_previous_etag(tmp_path):
     """Discarding a restart's ETag must not disable verification of the retry."""
     file = _snapshot_file("unknown", annexed=True)
-    first = _mock_response(b"he")
-    first.headers = {"etag": _MD5}
-    restart = _mock_response(b'{"er')
-    restart.headers = {"etag": hashlib.md5(b"heXXX").hexdigest()}
-    first.status_code = restart.status_code = 200
-    last = _mock_response(b"XXX")
-    last.status_code = 206
-    last.headers = {"Content-Range": "bytes 2-4/5"}
-    first.ok = restart.ok = last.ok = True
     client = _make_dataset_client(bodies={})
-    client.get = AsyncMock(side_effect=[first, restart, last])
+    client.get.side_effect = [
+        _mock_response(b"he", etag=_MD5),
+        _mock_response(b'{"er', etag=hashlib.md5(b"heXXX").hexdigest()),
+        _mock_response(b"XXX", status=206, content_range="bytes 2-4/5"),
+    ]
     failures, _ = _run_download_files(
         tmp_path, client, [file], verify_hash=True, max_retries=2
     )
@@ -2484,8 +2393,6 @@ def test_restart_without_data_preserves_partial_file(tmp_path: Path, timeout: bo
     )
     client = _make_dataset_client(bodies={target.name: b"hello"})
     response = _mock_response(b"")
-    response.status_code = 200
-    response.ok = True
     if timeout:
         response.iter_content = AsyncMock(side_effect=niquests.ReadTimeout())
     client.get = AsyncMock(return_value=response)
@@ -2517,28 +2424,22 @@ def test_resume_after_interrupted_full_retry(
     )
     client = _make_dataset_client(bodies={target.name: body})
 
-    rejected = _mock_response(b"")
-    rejected.status_code = 416
-    restart = _mock_response(body[:50], body[50:offset], niquests.ReadTimeout())
-    restart.status_code = 200
-    restart.ok = True
-    remaining = _mock_response(body[resume_at:])
-    remaining.status_code = 206 if resume_at else 200
-    remaining.ok = True
-    if resume_at:
-        remaining.headers = {"Content-Range": f"bytes {resume_at}-299/300"}
-    client.get = AsyncMock(
-        side_effect=[rejected, niquests.ReadTimeout(), restart, remaining]
-    )
+    client.get.side_effect = [
+        _mock_response(b"", status=416),
+        niquests.ReadTimeout(),
+        _mock_response(body[:50], body[50:offset], niquests.ReadTimeout()),
+        _mock_response(
+            body[resume_at:],
+            status=206 if resume_at else 200,
+            content_range=f"bytes {resume_at}-299/300" if resume_at else None,
+        ),
+    ]
     progress = Progress(disable=True)
     with patch.object(_download, "_make_progress", return_value=progress):
         failures, stats = _run_download_files(tmp_path, client, [file], max_retries=3)
 
-    ranges = [
-        call.kwargs["headers"].get("Range") for call in client.get.await_args_list
-    ]
     final_range = f"bytes={resume_at}-" if resume_at else None
-    assert ranges == ["bytes=90-", None, None, final_range]
+    assert _requested_ranges(client) == ["bytes=90-", None, None, final_range]
     assert not failures
     assert target.read_bytes() == body
     # The full restart replaced the original 90 bytes, even if it took two GETs.
