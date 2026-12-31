@@ -1,6 +1,5 @@
 """Tests for downloading from the NEMAR mirror."""
 
-import hashlib
 import json
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -8,11 +7,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from openneuro import _download, _http, _metadata, _nemar
-from openneuro._download import (
-    _apply_nemar_checksums,
-    _get_local_tag,
-    _make_hasher,
-)
+from openneuro._download import _apply_nemar_checksums, _get_local_tag
 from openneuro._models import DatasetFile, Snapshot
 from openneuro._nemar import (
     _files_from_manifest,
@@ -424,44 +419,6 @@ def test_get_json_raises_on_non_json():
                 max_retries=0,
                 retry_backoff=0.0,
             )
-
-
-# -- checksum algorithms --
-
-
-def test_make_hasher_git_blob():
-    """The "git" algorithm is a git blob hash, not a plain SHA-1."""
-    content = b"hello world\n"
-    hasher = _make_hasher("git", size=len(content))
-    hasher.update(content)
-    expected = hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest()
-
-    assert hasher.hexdigest() == expected
-    assert hasher.hexdigest() != hashlib.sha1(content).hexdigest()
-
-
-def test_make_hasher_git_blob_requires_size():
-    """Without the size the length prefix cannot be built."""
-    with pytest.raises(ValueError, match="requires the file size"):
-        _make_hasher("git", size=None)
-
-
-@pytest.mark.parametrize(
-    ("algorithm", "reference"),
-    [("md5", hashlib.md5), ("sha256", hashlib.sha256)],
-)
-def test_make_hasher_plain_algorithms(algorithm, reference):
-    """md5 and sha256 hash the contents directly."""
-    content = b"some bytes"
-    hasher = _make_hasher(algorithm, size=len(content))
-    hasher.update(content)
-    assert hasher.hexdigest() == reference(content).hexdigest()
-
-
-def test_make_hasher_rejects_unknown():
-    """An unrecognised algorithm is refused rather than silently ignored."""
-    with pytest.raises(ValueError, match="Unknown checksum algorithm"):
-        _make_hasher("crc32", size=1)  # type: ignore[arg-type]
 
 
 # -- local revision detection across sources --

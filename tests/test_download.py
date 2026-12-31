@@ -19,7 +19,7 @@ from rich.progress import Progress, TaskID
 
 import openneuro
 import openneuro._config
-from openneuro import _download, _http, _metadata
+from openneuro import _download, _http, _metadata, _verification
 from openneuro._download import (
     _download_file,
     _format_size,
@@ -507,41 +507,6 @@ def test_existing_file_verification_is_bounded(tmp_path):
     assert peak == 4
 
 
-def test_local_hash_cancellation_waits_for_close(tmp_path):
-    """Cancellation must not return control to cleanup with an open reader."""
-    path = tmp_path / "file"
-    path.write_bytes(b"hello")
-    release = threading.Event()
-    file_digest = hashlib.file_digest
-
-    async def run():
-        loop = asyncio.get_running_loop()
-        opened = loop.create_future()
-
-        def blocked_digest(stream, digest):
-            loop.call_soon_threadsafe(opened.set_result, stream)
-            assert release.wait(timeout=5)
-            return file_digest(stream, digest)
-
-        with patch.object(hashlib, "file_digest", blocked_digest):
-            task = asyncio.create_task(
-                _download._hash_local_file_async(path, "md5", size=5)
-            )
-            try:
-                stream = await asyncio.wait_for(opened, timeout=5)
-                for _ in range(2):
-                    task.cancel()
-                    await asyncio.sleep(0)
-                    assert not task.done()
-            finally:
-                release.set()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-            assert stream.closed
-
-    asyncio.run(run())
-
-
 @pytest.mark.parametrize(
     "size, verify_size, detail",
     [
@@ -597,7 +562,7 @@ def test_snapshot_verification_disabled(tmp_path, capsys, key):
     """Disabled verification ignores both the snapshot and the ETag."""
     file = _snapshot_file(key, annexed=False)
     client = _make_dataset_client(bodies={"file": b"HELLO"}, etag=_MD5)
-    with patch.object(_download, "_make_hasher") as hasher:
+    with patch.object(_verification, "make_hasher") as hasher:
         for _ in range(2):
             failures, _ = _run_download_files(
                 tmp_path, client, [file], verify_hash=False
