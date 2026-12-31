@@ -3,6 +3,9 @@
 Download entire [OpenNeuro](https://openneuro.org) datasets or just the files
 you need with a single command. No DataLad, git-annex, or AWS CLI required.
 
+With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed,
+you can download an entire dataset directly from your terminal:
+
 ```shell
 # Full dataset: about 2.46 GB at revision 1.0.1
 uvx openneuro-py download --dataset=ds000246
@@ -21,10 +24,6 @@ steps necessary.
 ![openneuro-py in action](https://raw.githubusercontent.com/openneuro-py/openneuro-py/main/openneuro-py.gif)
 
 ## Using the command line
-
-The examples use `uvx`, which comes with [uv](https://docs.astral.sh/uv/).
-You don't need to install `openneuro-py` separately. If you've already
-[installed it for Python](#using-python), omit `uvx`.
 
 ### Choose where to save your data
 
