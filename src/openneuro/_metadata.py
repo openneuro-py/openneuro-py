@@ -148,13 +148,18 @@ def _safe_query(
 
 
 def _check_snapshot_exists(
-    *, dataset_id: str, tag: str, max_retries: int, retry_backoff: float
+    *,
+    dataset_id: str,
+    tag: str,
+    max_retries: int,
+    retry_backoff: float,
+    metadata_timeout: float,
 ) -> None:
     query = all_snapshots_query_template.substitute(dataset_id=dataset_id)
     response_json = _retry_request(
         query,
         what="fetching list of snapshots",
-        timeout=60.0,
+        timeout=metadata_timeout,
         max_retries=max_retries,
         retry_backoff=retry_backoff,
     )
@@ -253,6 +258,7 @@ def _get_openneuro_metadata(
             tag=tag,
             max_retries=max_retries,
             retry_backoff=retry_backoff,
+            metadata_timeout=metadata_timeout,
         )
         query = snapshot_query_template.substitute(dataset_id=dataset_id, tag=tag)
 

@@ -209,6 +209,30 @@ def test_safe_query_raises_on_non_retryable_non_json():
         _metadata._safe_query("query { test }")
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected"), [({}, 15.0), ({"metadata_timeout": 2}, 2)]
+)
+def test_pinned_snapshot_timeout(kwargs, expected):
+    """Listing tags and retrieving the pinned snapshot use the same timeout."""
+    snapshot = {"id": "ds000117:1.1.0", "files": []}
+    listing = {"dataset": {"snapshots": [{"id": snapshot["id"]}]}}
+    with patch.object(
+        _metadata,
+        "_safe_query",
+        side_effect=[
+            ({"data": listing}, None),
+            ({"data": {"snapshot": snapshot}}, None),
+        ],
+    ) as query:
+        _metadata.get_snapshot(
+            dataset_id="ds000117", tag="1.1.0", max_retries=0, **kwargs
+        )
+    assert [call.kwargs["timeout"] for call in query.call_args_list] == [
+        expected,
+        expected,
+    ]
+
+
 def test_unknown_tag():
     """Reject an unknown tag before requesting any files."""
     data = {"dataset": {"snapshots": [{"id": "ds000117:1.1.0"}]}}
@@ -220,7 +244,7 @@ def test_unknown_tag():
     ):
         _metadata.get_snapshot(dataset_id="ds000117", tag="missing", max_retries=0)
     query.assert_called_once()
-    assert query.call_args.kwargs["timeout"] == 60.0
+    assert query.call_args.kwargs["timeout"] == 15.0
 
 
 def test_snapshot_retry_and_validation():
