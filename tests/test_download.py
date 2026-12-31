@@ -1006,6 +1006,71 @@ def test_interrupted_json_error_matches_size(tmp_path, existing, max_retries):
         assert stats.n_bytes == progress.tasks[0].completed == 0
 
 
+@pytest.mark.parametrize("cli", [False, True])
+@pytest.mark.parametrize("show_progress", [True, False])
+def test_download_progress(tmp_path, capsys, cli, show_progress):
+    """Only the bars disappear when progress is disabled via Python or the CLI."""
+    from typer.testing import CliRunner
+
+    from openneuro._cli import app
+
+    file = _snapshot_file("unknown", annexed=True)
+    snapshot = Snapshot(id="ds000246:1.0.1", files=[file])
+    with (
+        patch.object(_metadata, "get_snapshot", return_value=snapshot),
+        patch.object(_download.niquests, "AsyncSession") as session,
+    ):
+        session.return_value.__aenter__.return_value = _make_dataset_client(
+            bodies={"file": b"hello"}
+        )
+        if cli:
+            args = [
+                "download",
+                "--dataset=ds000246",
+                f"--target-dir={tmp_path}",
+                "--source=openneuro",
+            ]
+            if not show_progress:
+                args.append("--no-progress")
+            result = CliRunner().invoke(app, args)
+            assert result.exit_code == 0, result.output
+            output = result.stderr
+        else:
+            kwargs = {} if show_progress else {"progress": False}
+            openneuro.download(
+                dataset="ds000246", target_dir=tmp_path, source="openneuro", **kwargs
+            )
+            output = capsys.readouterr().err
+
+    output = " ".join(output.split())
+    assert ("Overall" in output) is show_progress
+    assert "downloading as needed" in output
+    assert "No usable checksum" in output
+    assert "downloaded 1 file and 5 B" in output
+    assert (tmp_path / "file").read_bytes() == b"hello"
+
+
+@pytest.mark.parametrize("show_progress", [True, False])
+def test_notebook_progress(tmp_path, show_progress):
+    """Don't schedule a notebook refresher for a hidden display."""
+    client = _make_dataset_client(bodies={"file": b"hello"})
+    with (
+        patch.object(_download.console, "is_jupyter", True),
+        patch("rich.live.Live.start") as start,
+        patch.object(_download, "_refresh_progress") as refresh,
+    ):
+        failures, stats = _run_download_files(
+            tmp_path,
+            client,
+            [_snapshot_file("unknown", annexed=True)],
+            show_progress=show_progress,
+        )
+    assert not failures
+    assert stats.n_bytes == 5
+    assert start.called is show_progress
+    assert refresh.called is show_progress
+
+
 def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
     """Discarding a bad file on retry must uncount the bytes it contributed.
 
@@ -1026,7 +1091,7 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
 
     client = _make_dataset_client(bodies={name: b"x" * 100})
     with patch.object(
-        _download, "_make_progress", lambda: _RecordingProgress(disable=True)
+        _download, "_make_progress", return_value=_RecordingProgress(disable=True)
     ):
         failures, _ = _run_download_files(
             tmp_path,
@@ -1047,7 +1112,8 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
     assert not (tmp_path / name).exists()
 
 
-def test_partial_download_failure(tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("progress", [True, False])
+def test_partial_download_failure(tmp_path: Path, capsys, progress: bool) -> None:
     """A single file failure must not abort other downloads."""
     metadata = Snapshot.model_validate(load_json("mock_metadata_ds000117.json"))
     fail_filename = "participants.tsv"
@@ -1066,7 +1132,12 @@ def test_partial_download_failure(tmp_path: Path, capsys) -> None:
         patch.object(_download, "_download_file", side_effect=patched_download_file),
     ):
         with pytest.raises(RuntimeError, match="Failed to download 1 file"):
-            download(dataset="ds000117", source="openneuro", target_dir=tmp_path)
+            download(
+                dataset="ds000117",
+                source="openneuro",
+                target_dir=tmp_path,
+                progress=progress,
+            )
 
     assert fail_filename in attempted
     assert len(attempted) > 1
