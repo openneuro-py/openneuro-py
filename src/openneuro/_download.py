@@ -20,6 +20,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import math
 import re
 import tempfile
 import threading
@@ -1129,6 +1130,10 @@ def _run_coroutine_blocking(coroutine: Coroutine[Any, Any, _T]) -> _T:
     return result["value"]
 
 
+def _is_valid_metadata_timeout(timeout: float) -> bool:
+    return timeout > 0 and math.isfinite(timeout)
+
+
 def download(
     *,
     dataset: str,
@@ -1220,7 +1225,7 @@ def download(
     max_concurrent_downloads
         The maximum number of downloads to run in parallel.
     metadata_timeout
-        Timeout in seconds for metadata queries.
+        Positive, finite timeout in seconds for each metadata request.
     source
         Where to fetch the data from.
 
@@ -1241,6 +1246,8 @@ def download(
         raise ValueError("max_retries must be at least 0.")
     if max_concurrent_downloads < 1:
         raise ValueError("max_concurrent_downloads must be at least 1.")
+    if not _is_valid_metadata_timeout(metadata_timeout):
+        raise ValueError("metadata_timeout must be positive and finite.")
     source = get_source(source)
 
     msg_problems = "problems 🤯" if unicode_ok else "problems"

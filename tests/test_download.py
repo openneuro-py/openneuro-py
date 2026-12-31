@@ -1168,6 +1168,34 @@ def test_max_concurrent_downloads_cli_validation():
     assert result.exit_code == 2
 
 
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), float("-inf")])
+def test_invalid_metadata_timeout(timeout, tmp_path):
+    """Reject invalid timeouts before requesting metadata."""
+    with patch.object(_metadata, "get_snapshot") as metadata:
+        with pytest.raises(
+            ValueError, match="metadata_timeout must be positive and finite"
+        ):
+            download(dataset="ds000117", target_dir=tmp_path, metadata_timeout=timeout)
+    metadata.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf", "-inf"])
+def test_invalid_metadata_timeout_cli(timeout):
+    """Report a parameter error before starting the download."""
+    from typer.testing import CliRunner
+
+    from openneuro._cli import app
+
+    with patch("openneuro._cli.download") as mock_download:
+        result = CliRunner().invoke(
+            app, ["download", "--dataset=ds000117", f"--metadata-timeout={timeout}"]
+        )
+    assert result.exit_code == 2
+    assert "--metadata-timeout" in result.output
+    assert "positive and finite" in result.output
+    mock_download.assert_not_called()
+
+
 def test_multiple_include_options_cli():
     """The CLI should honor multiple --include (and --exclude) options."""
     from typer.testing import CliRunner
