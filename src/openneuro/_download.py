@@ -40,6 +40,7 @@ from urllib.parse import urlsplit
 
 import aiofiles
 import niquests
+from rich import filesize
 from rich.markup import escape
 from rich.progress import (
     BarColumn,
@@ -881,7 +882,7 @@ async def _download_files(
             )
         )
 
-    total_bytes = sum(fi.size or 0 for fi in file_infos)
+    total_bytes = _total_size(fi.size for fi in file_infos)
     # Cache both the redirecting origin and its destination even when
     # downloading one file at a time. pool_maxsize applies per origin.
     async with niquests.AsyncSession(
@@ -1114,14 +1115,23 @@ def _print_download_failures(failures: list[tuple[str, _DownloadError]]) -> None
     )
 
 
+def _total_size(sizes: Iterable[int | None]) -> int | None:
+    """Return the total only if every file has a known size."""
+    total = 0
+    for size in sizes:
+        if size is None:
+            return None
+        total += size
+    return total
+
+
+def _file_count(count: int) -> str:
+    return f"{count} file" if count == 1 else f"{count} files"
+
+
 def _format_size(num_bytes: int) -> str:
-    """Return a human-readable size like `0 B`, `12.3 kB`, or `1.2 GB`."""
-    size = float(num_bytes)
-    for unit in ("B", "kB", "MB", "GB", "TB"):
-        if abs(size) < 1024 or unit == "TB":
-            break
-        size /= 1024
-    return f"{num_bytes} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+    """Use Rich's decimal units, keeping the compact B suffix for bytes."""
+    return f"{num_bytes} B" if num_bytes < 1000 else filesize.decimal(num_bytes)
 
 
 def _run_coroutine_blocking(coroutine: Coroutine[Any, Any, _T]) -> _T:
@@ -1302,8 +1312,8 @@ def download(
         f"      https://github.com/openneuro-py/openneuro-py/issues\n"
     )
     cprint(msg, cli_only=True)
-    where = f"{dataset} from NEMAR" if source == "nemar" else dataset
-    cprint(_unicode(f"Preparing to download {where}", emoji="🌍"))
+    provider = "NEMAR" if source == "nemar" else "OpenNeuro"
+    cprint(_unicode(f"Fetching metadata for {dataset} from {provider}", emoji="🌍"))
 
     if target_dir is None:
         target_dir = Path(dataset)
@@ -1320,8 +1330,11 @@ def download(
         retry_backoff=retry_backoff,
         metadata_timeout=metadata_timeout,
     )
-    del tag
-    tag = metadata.id.replace(f"{dataset}:", "")
+    tag = metadata.id.removeprefix(f"{dataset}:")
+    # Without provenance, NEMAR reports its own version instead of an OpenNeuro tag.
+    label = "Snapshot" if source == "nemar" else "Revision"
+    cprint(_unicode(f"{label}: {tag}", end=""))
+    cprint(_unicode(f"Destination: {target_dir}", end=""))
     if target_dir.exists():
         # Once we find the first child, we know the directory is not empty, so we can
         # stop iterating immediately.
@@ -1337,7 +1350,7 @@ def download(
                 cprint(
                     "The existing files carry NEMAR's identifier rather than "
                     "an OpenNeuro revision, so the local revision cannot be "
-                    "determined. Each file is verified individually regardless."
+                    "determined."
                 )
             elif local_tag is None:
                 cprint(
@@ -1348,7 +1361,7 @@ def download(
                 )
             elif local_tag != tag:
                 raise FileExistsError(
-                    f"You requested to download revision {tag}, but "
+                    f"You requested to download {label.lower()} {tag}, but "
                     f"revision {local_tag} exists locally in the designated "
                     f"target directory. Please either remove this dataset or "
                     f"specify a different target directory, and try again."
@@ -1378,10 +1391,9 @@ def download(
             metadata_timeout=metadata_timeout,
         )
 
-    msg = (
-        f"Checking {len(files)} files, downloading as needed "
-        f"({max_concurrent_downloads} concurrent downloads)."
-    )
+    total = _total_size(file.size for file in files)
+    size = "total size unknown" if total is None else f"{_format_size(total)} total"
+    msg = f"Selected {_file_count(len(files))} ({size}). Downloading as needed."
     cprint(_unicode(msg, emoji="📥", end=""))
     if progress and not console.is_jupyter:
         cprint("")  # Blank line before the progress bars (terminal only)
@@ -1411,11 +1423,11 @@ def download(
     if failures:
         _print_download_failures(failures)
 
-    n_files = stats.n_files
-    plural = "file" if n_files == 1 else "files"
+    already_present = len(files) - stats.n_files
     summary = (
-        f"Finished downloading {dataset} "
-        f"(downloaded {n_files} {plural} and {_format_size(stats.n_bytes)}).\n"
+        f"Downloaded {_file_count(stats.n_files)} ({_format_size(stats.n_bytes)})."
     )
-    cprint(_unicode(summary, emoji="✅", end=""))
+    if already_present:
+        summary += f" {_file_count(already_present)} already present."
+    cprint(_unicode(summary + "\n", emoji="✅", end=""))
     cprint(_unicode("Please enjoy your brains.\n", emoji="🧠", end=""), cli_only=True)

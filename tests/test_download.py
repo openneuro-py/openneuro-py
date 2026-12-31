@@ -1008,46 +1008,121 @@ def test_interrupted_json_error_matches_size(tmp_path, existing, max_retries):
 
 @pytest.mark.parametrize("cli", [False, True])
 @pytest.mark.parametrize("show_progress", [True, False])
-def test_download_progress(tmp_path, capsys, cli, show_progress):
+def test_download_progress(tmp_path, capsys, monkeypatch, cli, show_progress):
     """Only the bars disappear when progress is disabled via Python or the CLI."""
     from typer.testing import CliRunner
 
     from openneuro._cli import app
 
-    file = _snapshot_file("unknown", annexed=True)
+    monkeypatch.delenv("OPENNEURO_SOURCE", raising=False)
+    body = b"x" * 8710
+    file = _snapshot_file("unknown", annexed=True, size=len(body))
     snapshot = Snapshot(id="ds000246:1.0.1", files=[file])
     with (
         patch.object(_metadata, "get_snapshot", return_value=snapshot),
         patch.object(_download.niquests, "AsyncSession") as session,
     ):
         session.return_value.__aenter__.return_value = _make_dataset_client(
-            bodies={"file": b"hello"}
+            bodies={"file": body}
         )
         if cli:
             args = [
                 "download",
                 "--dataset=ds000246",
                 f"--target-dir={tmp_path}",
-                "--source=openneuro",
             ]
             if not show_progress:
                 args.append("--no-progress")
             result = CliRunner().invoke(app, args)
             assert result.exit_code == 0, result.output
+            assert not result.stdout
             output = result.stderr
         else:
             kwargs = {} if show_progress else {"progress": False}
-            openneuro.download(
-                dataset="ds000246", target_dir=tmp_path, source="openneuro", **kwargs
-            )
+            openneuro.download(dataset="ds000246", target_dir=tmp_path, **kwargs)
             output = capsys.readouterr().err
 
+    assert str(tmp_path.resolve()) in output.replace("\n", "")
     output = " ".join(output.split())
     assert ("Overall" in output) is show_progress
-    assert "downloading as needed" in output
+    assert "ds000246 from OpenNeuro" in output
+    assert "Revision: 1.0.1" in output
+    assert "Selected 1 file (8.7 kB total)" in output
+    if show_progress:
+        assert "8.7/8.7 kB" in output
     assert "No usable checksum" in output
-    assert "downloaded 1 file and 5 B" in output
-    assert (tmp_path / "file").read_bytes() == b"hello"
+    assert "Downloaded 1 file (8.7 kB)." in output
+    assert "already present" not in output
+    assert (tmp_path / "file").read_bytes() == body
+
+
+def test_download_rerun(tmp_path, monkeypatch, capsys):
+    """Selected size includes local files, but transfer stats do not."""
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path.resolve() / "ds000246"
+    target.mkdir()
+    (target / "file").write_bytes(b"hello")
+    files = [
+        _snapshot_file("unknown", annexed=True),
+        DatasetFile(id="new", filename="new", urls=["https://example.org/new"], size=3),
+        DatasetFile(
+            id="empty", filename="empty", urls=["https://example.org/empty"], size=0
+        ),
+        DatasetFile(id="other", filename="other", size=100),
+    ]
+    snapshot = Snapshot(id="ds000246:1.0.0", files=files)
+    client = _make_dataset_client(bodies={"new": b"abc", "empty": b""})
+    with (
+        patch.object(_metadata, "get_snapshot", return_value=snapshot) as lookup,
+        patch.object(_download.niquests, "AsyncSession") as session,
+    ):
+        session.return_value.__aenter__.return_value = client
+        for expected in (
+            "Downloaded 2 files (3 B). 1 file already present.",
+            "Downloaded 0 files (0 B). 3 files already present.",
+        ):
+            download(
+                dataset="ds000246",
+                tag="1.0.0",
+                source="openneuro",
+                exclude=["other"],
+                verify_hash=False,
+                progress=False,
+            )
+            assert lookup.call_args.kwargs["tag"] == "1.0.0"
+            output = capsys.readouterr().err
+            assert str(target) in output.replace("\n", "")
+            output = " ".join(output.split())
+            assert "Revision: 1.0.0" in output
+            assert "Selected 3 files (8 B total)" in output
+            assert expected in output
+    assert client.get.await_count == 2
+
+
+def test_download_unknown_size(tmp_path, capsys):
+    """Neither the selection nor the bar should present a subtotal as the total."""
+    files = [
+        _snapshot_file("unknown", annexed=True),
+        DatasetFile(id="new", filename="new", urls=["https://example.org/new"]),
+    ]
+    snapshot = Snapshot(id="ds000246:v2", files=files)
+    with (
+        patch.object(_metadata, "get_snapshot", return_value=snapshot),
+        patch.object(_download.niquests, "AsyncSession") as session,
+    ):
+        session.return_value.__aenter__.return_value = _make_dataset_client(
+            bodies={"file": b"hello", "new": b"abc"}
+        )
+        download(
+            dataset="ds000246", target_dir=tmp_path, source="nemar", verify_hash=False
+        )
+    output = " ".join(capsys.readouterr().err.split())
+    assert "ds000246 from NEMAR" in output
+    assert "Snapshot: v2" in output
+    assert "Revision: v2" not in output
+    assert "Selected 2 files (total size unknown)" in output
+    assert "8/? bytes" in output
+    assert "Downloaded 2 files (8 B)." in output
 
 
 @pytest.mark.parametrize("show_progress", [True, False])
@@ -1142,6 +1217,7 @@ def test_partial_download_failure(tmp_path: Path, capsys, progress: bool) -> Non
     assert fail_filename in attempted
     assert len(attempted) > 1
     err = " ".join(capsys.readouterr().err.split())
+    assert "Downloaded " not in err
     assert _metadata.gql_url in err
     assert 'snapshot(datasetId: "ds000117"' in err
     assert 'tag: "1.1.0"' in err
@@ -2099,9 +2175,13 @@ def test_retrieve_and_write_to_disk_none_size(tmp_path: Path):
     [
         (0, "0 B"),
         (512, "512 B"),
-        (1023, "1023 B"),
+        (999, "999 B"),
+        (1000, "1.0 kB"),
+        (1023, "1.0 kB"),
         (1024, "1.0 kB"),
         (1536, "1.5 kB"),
+        (8710, "8.7 kB"),
+        (1500000, "1.5 MB"),
         (1048576, "1.0 MB"),
     ],
 )
