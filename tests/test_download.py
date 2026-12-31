@@ -16,6 +16,7 @@ import niquests
 import pytest
 from niquests.cookies import RequestsCookieJar, get_cookie_header
 from rich.progress import Progress, TaskID
+from rich.text import Text
 
 import openneuro
 import openneuro._config
@@ -1191,8 +1192,9 @@ def test_invalid_metadata_timeout_cli(timeout):
             app, ["download", "--dataset=ds000117", f"--metadata-timeout={timeout}"]
         )
     assert result.exit_code == 2
-    assert "--metadata-timeout" in result.output
-    assert "positive and finite" in result.output
+    output = Text.from_ansi(result.output).plain
+    assert "--metadata-timeout" in output
+    assert "positive and finite" in output
     mock_download.assert_not_called()
 
 
