@@ -557,23 +557,20 @@ def _check_json_error(data: bytes, remote_path: str) -> None:
 
 
 async def _read_restart_prefix(
-    chunks: AsyncIterator[bytes], *, remote_path: str, verify_size: bool
-) -> bytes:
-    """Keep the old file until a restart outgrows a JSON error or is complete."""
+    chunks: AsyncIterator[bytes], *, remote_path: str
+) -> tuple[bytes, Exception | None]:
+    """Buffer a possible JSON error along with any subsequent stream failure."""
     pending = b""
     try:
         async for chunk in chunks:
             pending += chunk
             if len(pending) >= _JSON_ERROR_LIMIT:
-                return pending
-    except allowed_retry_exceptions:
-        # Report a complete error even if the stream subsequently timed out.
-        if verify_size:
-            _check_json_error(pending, remote_path)
-        raise
+                break
+    except allowed_retry_exceptions as exc:
+        return pending, exc
     if not pending:
         raise _RetryableError(f"Empty response when restarting {remote_path}")
-    return pending
+    return pending, None
 
 
 async def _retrieve_and_write_to_disk(
@@ -623,13 +620,15 @@ async def _retrieve_and_write_to_disk(
 
     prefix = b""
     if restarting:
-        prefix = await _read_restart_prefix(
-            chunks, remote_path=remote_path, verify_size=verify_size
+        prefix, restart_error = await _read_restart_prefix(
+            chunks, remote_path=remote_path
         )
         if hash is not None:
             hash.update(prefix)
         if needs_json_check(len(prefix)):
             _check_json_error(prefix, remote_path)
+        if restart_error is not None:
+            raise restart_error
         if len(prefix) < _JSON_ERROR_LIMIT:
             # We reached EOF. Validate the entire replacement before truncating
             # the partial file; larger responses continue streaming as usual.

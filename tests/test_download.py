@@ -1754,6 +1754,34 @@ def test_unverified_json_error(
         assert not target.exists()
 
 
+@pytest.mark.parametrize("matches", [True, False])
+def test_restart_json_before_timeout(tmp_path: Path, matches: bool):
+    """Only an unverified JSON error should take precedence over a timeout."""
+    body = b'{"error": 0.1}'
+    target = tmp_path / "metrics.json"
+    target.write_bytes(body[:5])
+    file = DatasetFile(
+        filename=target.name,
+        urls=[f"https://example.org/{target.name}"],
+        size=len(body),
+        id="test",
+        checksum=hashlib.sha256(body if matches else b"other").hexdigest(),
+        checksum_algorithm="sha256",
+    )
+    client = _make_dataset_client(bodies={})
+    client.get.return_value = _mock_response(body[:5], body[5:], niquests.ReadTimeout())
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(
+            tmp_path, client, [file], verify_hash=True, max_retries=0
+        )
+    reason = "Request timed out" if matches else "JSON error response"
+    assert reason in failures[0][1].reason
+    assert target.read_bytes() == body[:5]
+    assert stats.n_bytes == 0
+    assert progress.tasks[0].completed == 5
+
+
 @pytest.mark.parametrize("timeout", [True, False])
 def test_restart_without_data_preserves_partial_file(tmp_path: Path, timeout: bool):
     """A full response with no usable bytes must not truncate the partial file."""
