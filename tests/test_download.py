@@ -2093,16 +2093,26 @@ async def _serve_counting_http(
     writer: asyncio.StreamWriter,
     conn_stats: dict[str, int],
     body: bytes,
+    *,
+    redirect_to: str | None = None,
 ) -> None:
     """Minimal keep-alive HTTP/1.1 handler that tracks open connections."""
+    conn_stats["opened"] = conn_stats.get("opened", 0) + 1
     conn_stats["open"] += 1
     conn_stats["peak"] = max(conn_stats["peak"], conn_stats["open"])
     try:
         while True:
             request = await reader.readuntil(b"\r\n\r\n")
-            method = request.split(b" ", 1)[0].decode()
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body))
-            if method == "GET":
+            if redirect_to is not None:
+                path = request.split(b" ", 2)[1].decode()
+                writer.write(
+                    f"HTTP/1.1 302 Found\r\nLocation: {redirect_to}{path}\r\n"
+                    "Content-Length: 0\r\n\r\n".encode()
+                )
+            else:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body)
+                )
                 writer.write(body)
             await writer.drain()
     except (asyncio.IncompleteReadError, ConnectionResetError):
@@ -2110,6 +2120,53 @@ async def _serve_counting_http(
     finally:
         conn_stats["open"] -= 1
         writer.close()
+
+
+def test_sequential_redirects_reuse_connections(tmp_path: Path):
+    """Keep both origins' connections cached even with a single download slot."""
+    counts = {"open": 0, "peak": 0}
+    body = b"hello"
+
+    async def run():
+        backend = await asyncio.start_server(
+            lambda r, w: _serve_counting_http(r, w, counts, body), "127.0.0.1", 0
+        )
+        destination = f"http://127.0.0.1:{backend.sockets[0].getsockname()[1]}"
+        frontend = await asyncio.start_server(
+            lambda r, w: _serve_counting_http(
+                r, w, counts, b"", redirect_to=destination
+            ),
+            "127.0.0.1",
+            0,
+        )
+        async with backend, frontend:
+            port = frontend.sockets[0].getsockname()[1]
+            files = [
+                DatasetFile(
+                    filename=str(i),
+                    id=str(i),
+                    size=len(body),
+                    urls=[f"http://127.0.0.1:{port}/{i}"],
+                )
+                for i in range(5)
+            ]
+            return await _download._download_files(
+                target_dir=tmp_path,
+                files=files,
+                verify_hash=False,
+                verify_size=True,
+                max_retries=0,
+                retry_backoff=0.0,
+                max_concurrent_downloads=1,
+                query_str="test",
+                stats=_download._DownloadStats(),
+                dataset_id="ds000000",
+            )
+
+    assert not asyncio.run(run())
+    assert counts["opened"] == 2  # One per origin, not two per file.
+    for i in range(5):
+        assert (tmp_path / str(i)).read_bytes() == body
 
 
 def test_resume_ignored_range_http(tmp_path: Path):

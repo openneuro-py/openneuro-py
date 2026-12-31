@@ -1269,9 +1269,10 @@ async def _download_files(
         )
 
     total_bytes = sum(fi.size or 0 for fi in file_infos)
-    # Share one pool sized to the network semaphore, not the file count.
+    # Cache both the redirecting origin and its destination even when
+    # downloading one file at a time. pool_maxsize applies per origin.
     async with niquests.AsyncSession(
-        pool_connections=max_concurrent_downloads,
+        pool_connections=max(2, max_concurrent_downloads),
         pool_maxsize=max_concurrent_downloads,
         # Race IPv6/IPv4 connections (RFC 8305) so a broken stack (e.g.,
         # non-working IPv6) does not stall or fail downloads.
