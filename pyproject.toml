@@ -17,7 +17,7 @@ dependencies = [
   "aiofiles",
   "niquests>=3.18.8",
   "platformdirs",
-  "pydantic>=2",
+  "pydantic>=2.4",
   "rich>=13.8",
   "typer>=0.24.0",
   "wcmatch>=13",
