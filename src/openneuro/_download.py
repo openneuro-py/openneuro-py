@@ -1675,9 +1675,12 @@ def _summary_files(*, selected: set[str], available: set[str]) -> set[str]:
         if table.endswith("_sessions.tsv"):
             dictionaries.add("sessions.json")
         else:
-            subject = table.partition("/")[0]
+            parts = table.split("/")
+            subject = parts[0]
             dictionaries.add(f"{subject}/{subject}_scans.json")
             dictionaries.add("scans.json")
+            if len(parts) == 3:  # sub-<label>/ses-<label>/..._scans.tsv
+                dictionaries.add(f"{parts[1]}_scans.json")
     return summaries | (dictionaries & available)
 
 

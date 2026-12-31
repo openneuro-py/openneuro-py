@@ -117,8 +117,8 @@ when present:
   (also with `.md`, `.rst` or `.txt` extensions), `CITATION.cff`, `CHANGES`
   and `.bidsignore`.
 - For the subjects and sessions selected by your filters: `*_sessions.tsv`,
-  `*_scans.tsv` and their JSON dictionaries, including shared `sessions.json`
-  and `scans.json` at the dataset root.
+  `*_scans.tsv` and their JSON dictionaries. At the dataset root, this includes
+  `sessions.json`, `scans.json` and matching `ses-<label>_scans.json` files.
 
 For example, selecting `sub-01/ses-01/meg` also downloads
 `sub-01/sub-01_sessions.tsv` and `sub-01/ses-01/sub-01_ses-01_scans.tsv`,

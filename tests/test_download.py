@@ -563,7 +563,8 @@ def test_essential_dataset_files(tmp_path: Path):
     assert _selected_files(tmp_path, names, exclude=["*", "**/.*"]) == essential
 
 
-def test_selected_session_metadata(tmp_path: Path):
+@pytest.mark.parametrize("root_dictionary", ["scans.json", "ses-a_scans.json"])
+def test_selected_session_metadata(tmp_path: Path, root_dictionary: str):
     """Restore only the structural metadata of the remaining session (gh-49)."""
     run = "sub-01/ses-a/meg/sub-01_ses-a_task-rest_run-01"
     selected = {f"{run}_meg.fif", f"{run}_channels.tsv"}
@@ -571,12 +572,13 @@ def test_selected_session_metadata(tmp_path: Path):
         "sessions.json",
         "sub-01/sub-01_sessions.tsv",
         "sub-01/sub-01_sessions.json",
-        "scans.json",
+        root_dictionary,
         "sub-01/sub-01_scans.json",
         "sub-01/ses-a/sub-01_ses-a_scans.tsv",
         "sub-01/ses-a/sub-01_ses-a_scans.json",
     }
     unrelated = {
+        "ses-b_scans.json",
         "sub-01/ses-a/meg/sub-01_ses-a_task-rest_run-02_channels.tsv",
         "sub-01/ses-a/sub-01_ses-a_task-rest_meg.json",
         "sub-01/ses-b/meg/sub-01_ses-b_task-rest_run-01_meg.fif",
