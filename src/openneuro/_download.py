@@ -18,8 +18,10 @@ download
 import asyncio
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
+import math
 import re
 import tempfile
 import threading
@@ -217,17 +219,35 @@ def _range_rejected(
 
 
 class _DownloadError(Exception):
-    """Terminal per-file download failure.
-
-    Carries a short human-readable reason, the direct download URL (may be
-    empty when no URL was available), and a dataset-level debug hint.
-    """
+    """Terminal per-file failure with a reason, optional host and dataset hint."""
 
     def __init__(self, reason: str, hint: str, url: str = "") -> None:
         super().__init__(reason)
         self.reason = reason
         self.hint = hint
-        self.url = url
+        # Direct URLs can be presigned. Never fall back to the raw URL, even
+        # when the failure was caused by a malformed address.
+        self.host = None
+        with contextlib.suppress(ValueError):
+            parts = urlsplit(url)
+            # Port validation is lazy. A slash in userinfo can otherwise
+            # leave a username masquerading as the host in "user:pass".
+            _ = parts.port
+            self.host = parts.hostname
+
+
+def _unexpected_failure_reason(exc: BaseException) -> str:
+    """Keep useful structured details without echoing arbitrary request text."""
+    name = type(exc).__name__
+    if isinstance(exc, KeyError) and len(exc.args) == 1:
+        key = exc.args[0]
+        if isinstance(key, str) and key.isidentifier():
+            return f"{name}: {key!r}"
+    if isinstance(exc, niquests.HTTPError) and exc.response is not None:
+        return f"{name}: HTTP {exc.response.status_code}"
+    if isinstance(exc, OSError) and isinstance(exc.errno, int):
+        return f"{name}: {errno.errorcode.get(exc.errno, exc.errno)}"
+    return name
 
 
 @dataclasses.dataclass(frozen=True)
@@ -509,8 +529,7 @@ async def _attempt_download(
                         # E.g. a 206 to the fallback GET, which had no Range.
                         resume.require_full_get = True
                         raise _RetryableError(
-                            f"Invalid Content-Range when resuming {info.remote_path}: "
-                            f"{response.headers.get('Content-Range')!r} "
+                            f"Invalid Content-Range when resuming {info.remote_path} "
                             f"(HTTP {response.status_code})"
                         )
                 elif local_file_size > 0 and resume.replacement_dir is None:
@@ -542,6 +561,13 @@ async def _attempt_download(
 
 
 _JSON_ERROR_LIMIT = 200
+_JSON_ERROR_REASONS = {
+    "busy": "Server busy",
+    "server busy": "Server busy",
+    "permission denied": "Permission denied",
+    "access denied": "Access denied",
+    "not found": "Not found",
+}
 
 
 def _check_json_error(data: bytes, remote_path: str) -> None:
@@ -551,9 +577,15 @@ def _check_json_error(data: bytes, remote_path: str) -> None:
     except (UnicodeDecodeError, json.JSONDecodeError):
         return
     if isinstance(payload, dict) and list(payload) == ["error"]:
-        raise _JSONErrorResponse(
-            f"Error downloading {remote_path}: got JSON error response: {payload}"
-        )
+        # Even an unsigned URL may redirect to a signed one. Report only
+        # known categories, never the server's original text.
+        reason = f"Error downloading {remote_path}: got JSON error response"
+        error = payload["error"]
+        if isinstance(error, str):
+            category = _JSON_ERROR_REASONS.get(error.strip().casefold())
+            if category:
+                reason += f": {category}"
+        raise _JSONErrorResponse(reason)
 
 
 async def _read_restart_prefix(
@@ -880,8 +912,6 @@ async def _download_files(
             download_tasks = [
                 _download_file(info=fi, context=context) for fi in file_infos
             ]
-            remote_paths = [fi.remote_path for fi in file_infos]
-            del file_infos
             # rich disables its background auto-refresh thread in Jupyter, so
             # drive refreshes ourselves on the download's event loop; otherwise
             # the bars would render once and then appear frozen (gh-323).
@@ -900,25 +930,16 @@ async def _download_files(
                     progress.refresh()  # paint the final state
 
     failures: list[tuple[str, _DownloadError]] = list(pre_failures)
-    for remote_path, result in zip(remote_paths, results):
+    for info, result in zip(file_infos, results):
         if isinstance(result, _DownloadError):
-            failures.append((remote_path, result))
+            failures.append((info.remote_path, result))
         elif isinstance(result, asyncio.CancelledError):
             raise result
         elif isinstance(result, BaseException):
-            # Unexpected exception — wrap it so it ends up in the summary too.
-            # Keep the type: these are bugs rather than download failures, and
-            # a bare message like "'urls'" says nothing without its KeyError.
-            detail = str(result)
-            name = type(result).__name__
-            failures.append(
-                (
-                    remote_path,
-                    _DownloadError(
-                        reason=f"{name}: {detail}" if detail else name, hint=""
-                    ),
-                )
+            error = _DownloadError(
+                reason=_unexpected_failure_reason(result), hint="", url=info.url
             )
+            failures.append((info.remote_path, error))
     return failures
 
 
@@ -1073,8 +1094,8 @@ def _print_download_failures(failures: list[tuple[str, _DownloadError]]) -> None
     for remote_path, exc in failures:
         lines.append(f"  {remote_path}")
         lines.append(f"    {arrow} {exc.reason}")
-        if exc.url:
-            lines.append(f"    {arrow} {exc.url}")
+        if exc.host:
+            lines.append(f"    {arrow} Host: {exc.host}")
     # The debug hint is dataset-level — print once.
     hint = next((exc.hint for _, exc in failures if exc.hint), None)
     if hint:
@@ -1138,6 +1159,10 @@ def _run_coroutine_blocking(coroutine: Coroutine[Any, Any, _T]) -> _T:
         # original worker-thread stack down to the real failure site.
         raise error["exc"]
     return result["value"]
+
+
+def _is_valid_metadata_timeout(timeout: float) -> bool:
+    return timeout > 0 and math.isfinite(timeout)
 
 
 def download(
@@ -1252,6 +1277,8 @@ def download(
         raise ValueError("max_retries must be at least 0.")
     if max_concurrent_downloads < 1:
         raise ValueError("max_concurrent_downloads must be at least 1.")
+    if not _is_valid_metadata_timeout(metadata_timeout):
+        raise ValueError("metadata_timeout must be positive and finite.")
     source = get_source(source)
 
     msg_problems = "problems 🤯" if unicode_ok else "problems"

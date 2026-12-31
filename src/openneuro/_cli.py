@@ -5,7 +5,7 @@ import typer
 import openneuro
 import openneuro._console
 from openneuro._config import Source
-from openneuro._download import download, login
+from openneuro._download import _is_valid_metadata_timeout, download, login
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
 
@@ -98,6 +98,10 @@ def download_cli(
     ] = None,
 ) -> None:
     """Download datasets from OpenNeuro."""
+    if not _is_valid_metadata_timeout(metadata_timeout):
+        raise typer.BadParameter(
+            "Must be positive and finite.", param_hint="--metadata-timeout"
+        )
     if nemar_checksums and not verify_hash:
         raise typer.BadParameter(
             "--nemar-checksums cannot be combined with --no-verify-hash: the "

@@ -135,7 +135,7 @@ def test_safe_query_retries_on_retryable_status(expected: _http.RetryReason):
 
 
 @pytest.mark.parametrize("source", ["openneuro", "nemar"])
-def test_truncated_metadata_responses(source, _no_token):
+def test_truncated_metadata_responses(source, _no_token, capsys):
     """Keep a truncated 429's headers and retry a truncated 200's body."""
     replies = iter([(429, True), (200, True), (200, False)])
 
@@ -174,6 +174,8 @@ def test_truncated_metadata_responses(source, _no_token):
             thread.join()
     assert result == {"data": {}}
     assert [call.args[0] for call in sleep.call_args_list] == [4.0, 1.0]
+    output = " ".join(capsys.readouterr().err.split())
+    assert "Response ended prematurely (2 bytes read, 10 more expected)" in output
 
 
 def test_retry_request_honours_retry_after():
@@ -209,6 +211,30 @@ def test_safe_query_raises_on_non_retryable_non_json():
         _metadata._safe_query("query { test }")
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected"), [({}, 15.0), ({"metadata_timeout": 2}, 2)]
+)
+def test_pinned_snapshot_timeout(kwargs, expected):
+    """Listing tags and retrieving the pinned snapshot use the same timeout."""
+    snapshot = {"id": "ds000117:1.1.0", "files": []}
+    listing = {"dataset": {"snapshots": [{"id": snapshot["id"]}]}}
+    with patch.object(
+        _metadata,
+        "_safe_query",
+        side_effect=[
+            ({"data": listing}, None),
+            ({"data": {"snapshot": snapshot}}, None),
+        ],
+    ) as query:
+        _metadata.get_snapshot(
+            dataset_id="ds000117", tag="1.1.0", max_retries=0, **kwargs
+        )
+    assert [call.kwargs["timeout"] for call in query.call_args_list] == [
+        expected,
+        expected,
+    ]
+
+
 def test_unknown_tag():
     """Reject an unknown tag before requesting any files."""
     data = {"dataset": {"snapshots": [{"id": "ds000117:1.1.0"}]}}
@@ -220,7 +246,7 @@ def test_unknown_tag():
     ):
         _metadata.get_snapshot(dataset_id="ds000117", tag="missing", max_retries=0)
     query.assert_called_once()
-    assert query.call_args.kwargs["timeout"] == 60.0
+    assert query.call_args.kwargs["timeout"] == 15.0
 
 
 def test_snapshot_retry_and_validation():

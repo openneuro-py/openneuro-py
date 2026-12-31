@@ -16,6 +16,7 @@ import niquests
 import pytest
 from niquests.cookies import RequestsCookieJar, get_cookie_header
 from rich.progress import Progress, TaskID
+from rich.text import Text
 
 import openneuro
 import openneuro._config
@@ -651,6 +652,125 @@ def test_concurrent_files_resume_independently(tmp_path: Path):
         assert (tmp_path / name).read_bytes() == body
 
 
+@pytest.mark.parametrize("cli", [False, True], ids=["library", "cli"])
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("status", "HTTP 403"),
+        ("stream", "ChunkedEncodingError"),
+        ("unexpected", "HTTPError: HTTP 401"),
+        ("body", "JSON error response"),
+        ("range", "Invalid Content-Range"),
+    ],
+)
+def test_signed_url_diagnostics(
+    tmp_path, monkeypatch, capsys, caplog, cli, failure, reason
+):
+    """Only requests, never diagnostics, may contain the signed URL."""
+    monkeypatch.setattr(openneuro._console, "_RUNNING_FROM_CLI", cli)
+    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_download, "auth_cookies", RequestsCookieJar)
+    url = (
+        "https://fakeuser:fakepass@storage.invalid/privatekey"
+        "?X-Amz-Signature=fakesig&token=faketoken#fakefragment"
+    )
+    name = "sub-01/data.bin"
+    file = DatasetFile(filename=name, urls=[url], size=1000, id=name)
+    client = _make_dataset_client(bodies={})
+    if failure == "status":
+        client.get.return_value = _mock_response(status=403)
+    elif failure == "stream":
+        client.get.return_value = _mock_response(
+            niquests.exceptions.ChunkedEncodingError(f"Reading {url} failed")
+        )
+    elif failure == "unexpected":
+        client.get.side_effect = niquests.HTTPError(
+            f"Unauthorized for {url}", response=_mock_response(status=401)
+        )
+    elif failure == "body":
+        client.get.return_value = _mock_response(json.dumps({"error": url}).encode())
+    else:
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_bytes(b"partial")
+        client.get.return_value = _mock_response(status=206, content_range=url)
+
+    failures, _ = _run_download_files(tmp_path, client, [file])
+    assert client.get.await_count
+    assert all(call.args == (url,) for call in client.get.await_args_list)
+    immediate = capsys.readouterr().err
+    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
+        _download._print_download_failures(failures)
+    summary = capsys.readouterr().err
+    for output in (immediate, summary, caplog.text):
+        assert "fake" not in output
+        assert "privatekey" not in output
+    assert name in summary and reason in summary and "storage.invalid" in summary
+    if failure != "unexpected":
+        assert name in immediate and reason in immediate
+    if failure in ("stream", "body", "range"):
+        assert "Retrying" in immediate
+    if not cli:
+        assert reason in caplog.text and name in caplog.text
+
+
+@pytest.mark.parametrize(
+    "chunk, reason",
+    [
+        (b'{"error":"busy"}', "Server busy"),
+        (b'{"error":"Permission denied"}', "Permission denied"),
+        (
+            niquests.exceptions.ChunkedEncodingError("Response ended prematurely"),
+            "Response ended prematurely",
+        ),
+        (
+            b'{"error":"Permission denied: https://storage.invalid/?token=fake"}',
+            "JSON error response",
+        ),
+        (
+            niquests.exceptions.ChunkedEncodingError(
+                "Response ended prematurely at https://storage.invalid/?token=fake"
+            ),
+            "Response ended prematurely",
+        ),
+    ],
+)
+def test_unsigned_url_diagnostics(tmp_path, monkeypatch, capsys, caplog, chunk, reason):
+    """Keep useful categories, but an unsigned URL may redirect to a signed one."""
+    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_download, "auth_cookies", RequestsCookieJar)
+    url = "https://openneuro.org/crn/data.bin"
+    file = DatasetFile(filename="data.bin", urls=[url], size=1000, id="data")
+    client = _make_dataset_client(bodies={})
+    client.get.return_value = _mock_response(chunk)
+
+    failures, _ = _run_download_files(tmp_path, client, [file])
+    assert reason in failures[0][1].reason
+    assert any(reason in msg and "Retrying" in msg for msg in caplog.messages)
+    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
+        _download._print_download_failures(failures)
+    for output in (capsys.readouterr().err, caplog.text):
+        assert reason in output
+        assert "storage.invalid" not in output and "fake" not in output
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://[broken/file?token=fake",
+        "https://fakeuser:fake/pass@storage.invalid/privatekey",
+    ],
+)
+def test_malformed_download_url(capsys, url):
+    """A malformed host must neither hide the original error nor leak the URL."""
+    error = _download._DownloadError(reason="ValueError", hint="", url=url)
+    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
+        _download._print_download_failures([("data.bin", error)])
+    summary = capsys.readouterr().err
+    assert "data.bin" in summary and "ValueError" in summary
+    assert "Host:" not in summary
+    assert "broken" not in summary and "fake" not in summary
+
+
 def test_unexpected_exception_keeps_its_type(tmp_path: Path):
     """A non-_DownloadError escaping a task is reported with its type.
 
@@ -1166,6 +1286,35 @@ def test_max_concurrent_downloads_cli_validation():
         ["download", "--dataset=ds000117", "--max-concurrent-downloads=0"],
     )
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), float("-inf")])
+def test_invalid_metadata_timeout(timeout, tmp_path):
+    """Reject invalid timeouts before requesting metadata."""
+    with patch.object(_metadata, "get_snapshot") as metadata:
+        with pytest.raises(
+            ValueError, match="metadata_timeout must be positive and finite"
+        ):
+            download(dataset="ds000117", target_dir=tmp_path, metadata_timeout=timeout)
+    metadata.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf", "-inf"])
+def test_invalid_metadata_timeout_cli(timeout):
+    """Report a parameter error before starting the download."""
+    from typer.testing import CliRunner
+
+    from openneuro._cli import app
+
+    with patch("openneuro._cli.download") as mock_download:
+        result = CliRunner().invoke(
+            app, ["download", "--dataset=ds000117", f"--metadata-timeout={timeout}"]
+        )
+    assert result.exit_code == 2
+    output = Text.from_ansi(result.output).plain
+    assert "--metadata-timeout" in output
+    assert "positive and finite" in output
+    mock_download.assert_not_called()
 
 
 def test_multiple_include_options_cli():
