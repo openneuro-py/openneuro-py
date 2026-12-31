@@ -96,6 +96,13 @@ def download_cli(
             show_default=False,
         ),
     ] = None,
+    no_progress: Annotated[
+        bool,
+        typer.Option(
+            "--no-progress",
+            help="Hide progress bars but keep status messages and warnings.",
+        ),
+    ] = False,
 ) -> None:
     """Download datasets from OpenNeuro."""
     if not _is_valid_metadata_timeout(metadata_timeout):
@@ -130,6 +137,7 @@ def download_cli(
         max_concurrent_downloads=max_concurrent_downloads,
         metadata_timeout=metadata_timeout,
         source=source,
+        progress=not no_progress,
     )
 
 

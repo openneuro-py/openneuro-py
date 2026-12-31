@@ -111,6 +111,15 @@ uvx openneuro-py login
 Paste the key at the prompt. You can now use the same commands as above
 for private datasets you have access to.
 
+### Hide progress bars
+
+Use `--no-progress` to hide the bars while keeping status messages, warnings,
+and the download summary:
+
+```shell
+uvx openneuro-py download --dataset=ds000246 --no-progress
+```
+
 ### Get help
 
 ```shell
@@ -144,6 +153,9 @@ on.download(
     include=["sub-0001/anat"],
 )
 ```
+
+Pass `progress=False` to `on.download()` to hide progress bars, including in
+notebooks. This doesn't change logging.
 
 ### Logging
 

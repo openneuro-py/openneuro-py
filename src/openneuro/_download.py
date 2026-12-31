@@ -771,7 +771,7 @@ async def _refresh_progress(progress: Progress, interval: float = 0.1) -> None:
         progress.refresh()
 
 
-def _make_progress() -> Progress:
+def _make_progress(*, enabled: bool) -> Progress:
     """Create the progress display shown while downloading files.
 
     A single `rich` progress display drives both the persistent "Overall"
@@ -788,6 +788,7 @@ def _make_progress() -> Progress:
         TransferSpeedColumn(),
         TimeRemainingColumn(),
         console=console,
+        disable=not enabled,
     )
 
 
@@ -837,6 +838,7 @@ async def _download_files(
     stats: _DownloadStats,
     dataset_id: str,
     debug_hint: str,
+    show_progress: bool = True,
 ) -> list[tuple[str, _DownloadError]]:
     """Download files concurrently, returning a list of per-file failures."""
     # Semaphore (counter) to limit maximum number of concurrent download
@@ -893,7 +895,7 @@ async def _download_files(
         # just on the GraphQL query that hands out the URLs (gh-367).
         # The jar is domain-scoped, so pre-signed S3 URLs never see the token.
         client.cookies.update(auth_cookies())
-        with _make_progress() as progress:
+        with _make_progress(enabled=show_progress) as progress:
             overall_task = progress.add_task("Overall", total=total_bytes)
             context = _DownloadContext(
                 client=client,
@@ -917,7 +919,7 @@ async def _download_files(
             # the bars would render once and then appear frozen (gh-323).
             refresher = (
                 asyncio.ensure_future(_refresh_progress(progress))
-                if console.is_jupyter
+                if show_progress and console.is_jupyter
                 else None
             )
             try:
@@ -1178,6 +1180,7 @@ def download(
     max_concurrent_downloads: int = 5,
     metadata_timeout: float = 15.0,
     source: Source | None = None,
+    progress: bool = True,
 ) -> None:
     """Download datasets from OpenNeuro.
 
@@ -1271,6 +1274,9 @@ def download(
 
         If `None`, the `OPENNEURO_SOURCE` environment variable is consulted,
         falling back to `"openneuro"`.
+    progress
+        Show download progress bars by default. Set to `False` to hide them
+        without changing logging, warnings, or the download summary.
 
     """
     if max_retries < 0:
@@ -1377,7 +1383,7 @@ def download(
         f"({max_concurrent_downloads} concurrent downloads)."
     )
     cprint(_unicode(msg, emoji="📥", end=""))
-    if not console.is_jupyter:
+    if progress and not console.is_jupyter:
         cprint("")  # Blank line before the progress bars (terminal only)
 
     stats = _DownloadStats()
@@ -1394,6 +1400,7 @@ def download(
         stats=stats,
         dataset_id=dataset,
         debug_hint=_metadata.debug_hint(dataset_id=dataset, tag=tag, source=source),
+        show_progress=progress,
     )
 
     # Block until the download actually finishes, even when a loop is already
