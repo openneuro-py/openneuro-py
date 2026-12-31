@@ -14,7 +14,7 @@ classifiers = [
   "Programming Language :: Python",
 ]
 dependencies = [
-  "aiofiles",
+  "aiofiles>=0.5",
   "niquests>=3.18.8",
   "platformdirs",
   "pydantic>=2.4",
