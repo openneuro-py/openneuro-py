@@ -9,8 +9,10 @@ download
           _safe_query
     _nemar.get_metadata          (source="nemar")
   _get_local_tag
-  _glob.glob_filter
-  _summary_files
+  _planning.select_files
+    _glob.glob_filter
+    _summary_files
+  _apply_nemar_checksums        (if needed)
   _download_files
     _download_file
       _attempt_download
@@ -37,7 +39,6 @@ from collections.abc import (
     Coroutine,
     Iterable,
 )
-from difflib import get_close_matches
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Literal, TypeVar
 from urllib.parse import urlsplit
@@ -58,7 +59,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from openneuro import __version__, _glob, _nemar
+from openneuro import __version__, _nemar, _planning
 from openneuro._config import Source, get_source, get_token, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
@@ -1631,59 +1632,6 @@ def _run_coroutine_blocking(coroutine: Coroutine[Any, Any, _T]) -> _T:
     return result["value"]
 
 
-_ESSENTIAL_FILES = {
-    "dataset_description.json",
-    "participants.tsv",
-    "participants.json",
-    "samples.tsv",
-    "samples.json",
-    "README",
-    "README.md",
-    "README.rst",
-    "README.txt",
-    "LICENSE",
-    "LICENSE.md",
-    "LICENSE.rst",
-    "LICENSE.txt",
-    "CITATION.cff",
-    "CHANGES",
-    ".bidsignore",
-}
-
-
-def _summary_files(*, selected: set[str], available: set[str]) -> set[str]:
-    """Find scans and sessions tables and their dictionaries for a BIDS subset."""
-    # Only raw, top-level subject directories count, not e.g. derivatives/sub-01.
-    tables = set()
-    for path in selected:
-        subject, sep, rest = path.partition("/")
-        if not sep or not subject.startswith("sub-"):
-            continue
-        tables.add(f"{subject}/{subject}_sessions.tsv")
-        session, sep, _ = rest.partition("/")
-        if sep and session.startswith("ses-"):
-            tables.add(f"{subject}/{session}/{subject}_{session}_scans.tsv")
-        else:
-            tables.add(f"{subject}/{subject}_scans.tsv")
-
-    # A column dictionary can be shared across sessions or the entire dataset.
-    # Don't fetch one if the corresponding table doesn't exist.
-    summaries = tables & available
-    dictionaries = set()
-    for table in summaries:
-        dictionaries.add(table.removesuffix(".tsv") + ".json")
-        if table.endswith("_sessions.tsv"):
-            dictionaries.add("sessions.json")
-        else:
-            parts = table.split("/")
-            subject = parts[0]
-            dictionaries.add(f"{subject}/{subject}_scans.json")
-            dictionaries.add("scans.json")
-            if len(parts) == 3:  # sub-<label>/ses-<label>/..._scans.tsv
-                dictionaries.add(f"{parts[1]}_scans.json")
-    return summaries | (dictionaries & available)
-
-
 def download(
     *,
     dataset: str,
@@ -1822,12 +1770,6 @@ def download(
         target_dir = Path(target_dir)
     target_dir = target_dir.expanduser().resolve()
 
-    include = [include] if isinstance(include, str) else include
-    include = [] if include is None else list(include)
-
-    exclude = [exclude] if isinstance(exclude, str) else exclude
-    exclude = [] if exclude is None else list(exclude)
-
     retry_backoff = 0.5  # seconds
     metadata = _get_download_metadata(
         dataset_id=dataset,
@@ -1871,46 +1813,8 @@ def download(
                     f"specify a different target directory, and try again."
                 )
 
-    all_files = metadata.files
+    files = _planning.select_files(metadata.files, include=include, exclude=exclude)
     del metadata
-
-    filenames = [f.filename for f in all_files]
-
-    if include:
-        included = _glob.glob_filter(filenames, include)
-        included_set = {f for matches in included.values() for f in matches}
-    else:
-        included_set = {f for f in filenames if not _glob.is_dotfile(f)}
-
-    if exclude:
-        excluded = _glob.glob_filter(filenames, exclude)
-        excluded_set = {f for matches in excluded.values() for f in matches}
-    else:
-        excluded_set = set()
-
-    keep = included_set - excluded_set
-    if include or exclude:
-        keep |= _summary_files(selected=keep, available=set(filenames))
-    keep |= _ESSENTIAL_FILES
-    files: list[DatasetFile] = [f for f in all_files if f.filename in keep]
-
-    if include:
-        for pattern, matches in included.items():
-            if not matches:
-                has_glob = any(c in pattern for c in "*?[")
-                maybe = [] if has_glob else get_close_matches(pattern, filenames)
-                if maybe:
-                    extra = (
-                        "Perhaps you mean one of these paths:\n- "
-                        + "\n- ".join(maybe)
-                        + "\n"
-                    )
-                else:
-                    extra = "There were no similar filenames found in the metadata. "
-                raise RuntimeError(
-                    f"Could not find path in the dataset:\n- {pattern}\n{extra}"
-                    "Please check your includes."
-                )
 
     # Only an explicit request gives NEMAR priority over snapshot checksums.
     if source == "openneuro" and (
