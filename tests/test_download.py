@@ -685,6 +685,44 @@ def test_download_files_collects_failures(tmp_path: Path):
     assert stats.n_bytes == 200
 
 
+def test_concurrent_files_resume_independently(tmp_path: Path):
+    """Each file can spend its retry and retain its own prefix and checksum."""
+    bodies = {"a.txt": b"hello", "b.txt": b"world"}
+    files = [
+        DatasetFile(
+            filename=name,
+            urls=[f"https://example.com/{name}"],
+            size=len(body),
+            id=name,
+            checksum=hashlib.md5(body).hexdigest(),
+            checksum_algorithm="md5",
+        )
+        for name, body in bodies.items()
+    ]
+    ranges = {name: [] for name in bodies}
+
+    async def get(url, *, headers, **kwargs):
+        name = url.rsplit("/", 1)[-1]
+        body = bodies[name]
+        offset = 2 if name == "a.txt" else 3
+        ranges[name].append(headers.get("Range"))
+        if len(ranges[name]) == 1:
+            return _mock_response(body[:offset])
+        return _mock_response(
+            body[offset:], status=206, content_range=f"bytes {offset}-4/5"
+        )
+
+    client = _make_dataset_client(bodies={})
+    client.get.side_effect = get
+    failures, stats = _run_download_files(tmp_path, client, files, verify_hash=True)
+
+    assert not failures
+    assert ranges == {"a.txt": [None, "bytes=2-"], "b.txt": [None, "bytes=3-"]}
+    assert (stats.n_files, stats.n_bytes) == (2, 10)
+    for name, body in bodies.items():
+        assert (tmp_path / name).read_bytes() == body
+
+
 def test_unexpected_exception_keeps_its_type(tmp_path: Path):
     """A non-_DownloadError escaping a task is reported with its type.
 
@@ -967,9 +1005,9 @@ def test_partial_download_failure(tmp_path: Path) -> None:
     fail_filename = "participants.tsv"
     attempted: list[str] = []
 
-    async def patched_download_file(*, remote_path: str, **kwargs):
-        attempted.append(remote_path)
-        if remote_path == fail_filename:
+    async def patched_download_file(*, info: _download._FileInfo, context):
+        attempted.append(info.remote_path)
+        if info.remote_path == fail_filename:
             raise _download._DownloadError(reason="Size mismatch.", hint="")
 
     with (
@@ -1407,26 +1445,29 @@ def _run_download_file(
 
     async def run():
         with _progress_and_task() as (progress, overall_task):
-            await _download_file(
-                client=mock_client,
+            info = _download._FileInfo(
                 url="https://example.com/test.txt",
-                remote_file_size=remote_file_size,
+                size=remote_file_size,
                 outfile=tmp_path / "test.txt",
                 remote_path="test.txt",
-                verify_hash=True,
                 checksum=_MD5,
                 checksum_algorithm="md5",
+            )
+            context = _download._DownloadContext(
+                client=mock_client,
+                verify_hash=True,
                 verify_size=False,
                 max_retries=3,
                 retry_backoff=retry_backoff,
                 semaphore=semaphore,
                 verification_semaphore=asyncio.Semaphore(1),
                 cooldown=cooldown or _download._HostCooldown(),
-                query_str="test query",
+                debug_hint="test query",
                 progress=progress,
                 overall_task=overall_task,
                 stats=stats,
             )
+            await _download_file(info=info, context=context)
 
     asyncio.run(run())
     return stats
@@ -2049,27 +2090,27 @@ def test_redirect_cooldown_does_not_block_other_hosts(
         semaphore = asyncio.Semaphore(1)
         async with front, back, niquests.AsyncSession() as client:
             with _progress_and_task() as (progress, task):
+                context = _download._DownloadContext(
+                    client=client,
+                    verify_hash=False,
+                    verify_size=True,
+                    max_retries=0,
+                    retry_backoff=0.5,
+                    semaphore=semaphore,
+                    verification_semaphore=asyncio.Semaphore(1),
+                    cooldown=cooldown,
+                    debug_hint="test",
+                    progress=progress,
+                    overall_task=task,
+                    stats=_download._DownloadStats(),
+                )
 
                 async def fetch(url):
                     name = url.rsplit("/", 1)[-1]
-                    await _download_file(
-                        client=client,
-                        url=url,
-                        remote_file_size=5,
-                        outfile=tmp_path / name,
-                        remote_path=name,
-                        verify_hash=False,
-                        verify_size=True,
-                        max_retries=0,
-                        retry_backoff=0.5,
-                        semaphore=semaphore,
-                        verification_semaphore=asyncio.Semaphore(1),
-                        cooldown=cooldown,
-                        query_str="test",
-                        progress=progress,
-                        overall_task=task,
-                        stats=_download._DownloadStats(),
+                    info = _download._FileInfo(
+                        url=url, size=5, outfile=tmp_path / name, remote_path=name
                     )
+                    await _download_file(info=info, context=context)
 
                 with pytest.raises(_download._DownloadError, match="429"):
                     await fetch(frontend + "/redirect/limited")
