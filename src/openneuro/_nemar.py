@@ -338,8 +338,8 @@ def get_checksums(
 ) -> dict[str, Checksum]:
     """Fetch NEMAR's checksums for verifying an *OpenNeuro* download.
 
-    The manifest fills gaps by default and takes precedence when requested.
-    If the mirror is unavailable, keep source-only verification.
+    The downloader requests these only for `verify_hash="nemar"` and falls
+    back to OpenNeuro's snapshot checksums if the mirror is unavailable.
 
     Parameters
     ----------

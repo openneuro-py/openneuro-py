@@ -12,7 +12,7 @@ download
   _planning.select_files
     _glob.glob_filter
     _summary_files
-  _apply_nemar_checksums        (if needed)
+  _apply_nemar_checksums        (source="openneuro", verify_hash="nemar")
   _download_files
     _download_file
       _attempt_download
@@ -418,15 +418,6 @@ _OPENNEURO_DOI_RE = re.compile(
     r"^10\.18112/openneuro\.ds(?P<number>\d+)\.v(?P<version>.+)$"
 )
 _NEMAR_DOI_RE = re.compile(r"^10\.82901/nemar\.on(?P<number>\d+)(?:\.v.+)?$")
-
-#: Minimum size for triggering an automatic NEMAR lookup when a file
-#: lacks a usable snapshot checksum.
-#:
-#: 1 GiB matches OpenNeuro's observed part size: across ds000117, ds000246,
-#: ds002578, ds004317, and ds005398, the largest single-part file was 929.6 MB
-#: and the smallest multipart one 1175.0 MB, with part counts (`-3` at ~2.7 GB,
-#: `-4` at ~3.2 GB) consistent throughout.
-_MULTIPART_THRESHOLD = 1024**3
 
 
 def _auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
@@ -1358,12 +1349,8 @@ def _apply_nemar_checksums(
     max_retries: int,
     retry_backoff: float,
     metadata_timeout: float,
-    prefer_nemar: bool = False,
 ) -> list[DatasetFile]:
-    """Attach NEMAR's checksums to OpenNeuro files, where they apply.
-
-    Fill gaps by default. Only an explicit request selects NEMAR's checksum
-    in preference to a usable snapshot checksum.
+    """Prefer usable NEMAR checksums, keeping OpenNeuro's for other files.
 
     Returns the list unchanged when NEMAR cannot vouch for this revision, so a
     download never fails merely because the mirror was unavailable.
@@ -1382,7 +1369,7 @@ def _apply_nemar_checksums(
     n = 0
     for file in files:
         entry = checksums.get(file.filename)
-        if entry is None or (file.checksum is not None and not prefer_nemar):
+        if entry is None:
             updated.append(file)
             continue
         checksum, algorithm = entry
@@ -1401,7 +1388,7 @@ def _apply_nemar_checksums(
         )
 
     msg = f"Using NEMAR checksums for {n} of {len(files)} files."
-    if prefer_nemar and n < len(files):
+    if n < len(files):
         msg += " Falling back to OpenNeuro verification for the rest."
     cprint(_unicode(msg, emoji="🔎", end=""))
     return updated
@@ -1575,7 +1562,7 @@ def download(
     target_dir: Path | str | None = None,
     include: Iterable[str] | None = None,
     exclude: Iterable[str] | None = None,
-    verify_hash: bool | Literal["auto", "nemar"] = "auto",
+    verify_hash: bool | Literal["auto", "nemar"] = True,
     verify_size: bool = True,
     max_retries: int = 5,
     max_concurrent_downloads: int = 5,
@@ -1637,10 +1624,9 @@ def download(
         checksum is available, the downloader warns and can only verify
         the size when it is known and size checking is enabled.
 
-        - `"auto"` (default) consults NEMAR only when a selected file of at
-          least 1 GiB lacks a usable snapshot checksum. Its manifest fills
-          gaps without replacing snapshot checksums.
-        - `True` uses only the selected source.
+        - `True` (default) uses only the selected source's checksums.
+        - `"auto"` is a compatibility alias for `True`. It no longer queries
+          NEMAR for missing OpenNeuro checksums, regardless of file size.
         - `"nemar"` always consults NEMAR for OpenNeuro downloads. Use its
           checksum instead of the snapshot checksum wherever available.
         - `False` disables hash checking.
@@ -1752,20 +1738,9 @@ def download(
     files = _planning.select_files(metadata.files, include=include, exclude=exclude)
     del metadata
 
-    # Only an explicit request gives NEMAR priority over snapshot checksums.
-    if source == "openneuro" and (
-        verify_hash == "nemar"
-        or (
-            verify_hash == "auto"
-            and any(
-                (f.size or 0) >= _MULTIPART_THRESHOLD and f.checksum is None
-                for f in files
-            )
-        )
-    ):
+    if source == "openneuro" and verify_hash == "nemar":
         files = _apply_nemar_checksums(
             files,
-            prefer_nemar=verify_hash == "nemar",
             dataset_id=dataset,
             tag=tag,
             max_retries=max_retries,

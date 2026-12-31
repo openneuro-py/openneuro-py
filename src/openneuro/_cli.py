@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated
 
 import typer
 
@@ -47,16 +47,15 @@ def download_cli(
         ),
     ] = True,
     nemar_checksums: Annotated[
-        bool | None,
+        bool,
         typer.Option(
             "--nemar-checksums/--no-nemar-checksums",
             help="Prefer NEMAR checksums for OpenNeuro downloads, falling back "
-            "to OpenNeuro verification where unavailable. By default NEMAR "
-            "only fills gaps if a selected file of at least 1 GiB lacks a "
-            "snapshot checksum. --no-nemar-checksums skips the lookup. "
+            "to OpenNeuro checksums where unavailable. By default, use only "
+            "OpenNeuro snapshot checksums without contacting NEMAR. "
             "Ignored when --source=nemar.",
         ),
-    ] = None,
+    ] = False,
     verify_size: Annotated[
         bool,
         typer.Option(help="Whether to check the size of each downloaded file."),
@@ -103,24 +102,13 @@ def download_cli(
             "--nemar-checksums cannot be combined with --no-verify-hash: the "
             "first asks for NEMAR verification, the second for none."
         )
-    # --no-verify-hash means no hashing at all; otherwise --nemar-checksums
-    # decides how hard we look: unset consults NEMAR only when it can help.
-    verify: bool | Literal["auto", "nemar"]
-    if not verify_hash:
-        verify = False
-    elif nemar_checksums is None:
-        verify = "auto"
-    elif nemar_checksums:
-        verify = "nemar"
-    else:
-        verify = True
     download(
         dataset=dataset,
         tag=tag,
         target_dir=target_dir,
         include=include,
         exclude=exclude,
-        verify_hash=verify,
+        verify_hash="nemar" if nemar_checksums else verify_hash,
         verify_size=verify_size,
         max_retries=max_retries,
         max_concurrent_downloads=max_concurrent_downloads,

@@ -173,19 +173,20 @@ existing files and resumed downloads. It reads MD5 or SHA-256 from git-annex
 keys and uses Git blob SHA-1 for regular Git files. This works even for
 multipart uploads and requires no Git or git-annex installation.
 
-By default (`verify_hash="auto"`), if a selected file of at least 1 GiB lacks a
-usable snapshot checksum, `openneuro-py` asks NEMAR for missing checksums.
-Snapshot checksums take precedence in this mode. If neither source supplies
-a usable checksum, the downloader warns you. It checks only the file size
-when known and size checking is enabled. Otherwise, downloaded data is
-not verified. Existing files of the expected size are skipped without
+By default (`verify_hash=True`), OpenNeuro downloads use only snapshot
+checksums. `verify_hash="auto"` is now an alias for `True`: it no longer
+contacts NEMAR for missing checksums, even for large files.
+
+If no usable checksum is available, the downloader warns you. It checks only
+the file size when known and size checking is enabled. Otherwise, downloaded
+data is not verified. Existing files of the expected size are skipped without
 a network request for the file.
 
 ```shell
-# Prefer NEMAR checksums regardless of size (verify_hash="nemar"):
+# Prefer NEMAR checksums (verify_hash="nemar"):
 openneuro-py download --dataset=ds000246 --nemar-checksums
 
-# Use only the selected source (verify_hash=True):
+# Use only the selected source (default, verify_hash=True):
 openneuro-py download --dataset=ds000246 --no-nemar-checksums
 ```
 
