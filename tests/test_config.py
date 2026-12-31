@@ -77,6 +77,25 @@ def test_login_permissions(tmp_path: Path, existing: bool):
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
+@pytest.mark.parametrize("failure", ["pathlib.Path.chmod", "json.dump", "os.replace"])
+def test_failed_login_preserves_config(tmp_path: Path, failure: str):
+    """Keep the original credentials and remove any temporary file on failure."""
+    path = tmp_path / "config.json"
+    original = b'{"endpoint": "https://openneuro.org/", "apikey": "old"}'
+    path.write_bytes(original)
+
+    with (
+        mock.patch.object(openneuro._config, "CONFIG_PATH", path),
+        mock.patch("getpass.getpass", return_value="new"),
+        mock.patch(failure, side_effect=PermissionError),
+        pytest.raises(PermissionError),
+    ):
+        openneuro.login()
+
+    assert path.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [path]
+
+
 @pytest.mark.parametrize(
     ("explicit", "env", "expected"),
     [

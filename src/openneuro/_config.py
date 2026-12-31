@@ -3,6 +3,7 @@ import json
 import os
 import stat
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal, TypedDict, get_args
 
 import platformdirs
@@ -82,12 +83,18 @@ def init_config() -> None:
     }
 
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-    mode = stat.S_IRUSR | stat.S_IWUSR
-    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        # os.open only applies the mode when creating a new file.
-        CONFIG_PATH.chmod(mode)
-        json.dump(config, f, indent=2)
+    # Keep the old credentials until the new file is complete and closed.
+    temp = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=CONFIG_PATH.parent, delete=False
+    )
+    try:
+        with temp:
+            Path(temp.name).chmod(stat.S_IRUSR | stat.S_IWUSR)
+            json.dump(config, temp, indent=2)
+        os.replace(temp.name, CONFIG_PATH)
+    except BaseException:
+        Path(temp.name).unlink(missing_ok=True)
+        raise
 
 
 def load_config() -> dict[str, str]:
