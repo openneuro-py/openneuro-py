@@ -135,7 +135,7 @@ def test_safe_query_retries_on_retryable_status(expected: _http.RetryReason):
 
 
 @pytest.mark.parametrize("source", ["openneuro", "nemar"])
-def test_truncated_metadata_responses(source, _no_token):
+def test_truncated_metadata_responses(source, _no_token, capsys):
     """Keep a truncated 429's headers and retry a truncated 200's body."""
     replies = iter([(429, True), (200, True), (200, False)])
 
@@ -174,6 +174,8 @@ def test_truncated_metadata_responses(source, _no_token):
             thread.join()
     assert result == {"data": {}}
     assert [call.args[0] for call in sleep.call_args_list] == [4.0, 1.0]
+    output = " ".join(capsys.readouterr().err.split())
+    assert "Response ended prematurely (2 bytes read, 10 more expected)" in output
 
 
 def test_retry_request_honours_retry_after():

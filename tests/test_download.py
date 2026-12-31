@@ -714,6 +714,46 @@ def test_signed_url_diagnostics(
 
 
 @pytest.mark.parametrize(
+    "chunk, reason",
+    [
+        (b'{"error":"busy"}', "Server busy"),
+        (b'{"error":"Permission denied"}', "Permission denied"),
+        (
+            niquests.exceptions.ChunkedEncodingError("Response ended prematurely"),
+            "Response ended prematurely",
+        ),
+        (
+            b'{"error":"Permission denied: https://storage.invalid/?token=fake"}',
+            "JSON error response",
+        ),
+        (
+            niquests.exceptions.ChunkedEncodingError(
+                "Response ended prematurely at https://storage.invalid/?token=fake"
+            ),
+            "Response ended prematurely",
+        ),
+    ],
+)
+def test_unsigned_url_diagnostics(tmp_path, monkeypatch, capsys, caplog, chunk, reason):
+    """Keep useful categories, but an unsigned URL may redirect to a signed one."""
+    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_download, "auth_cookies", RequestsCookieJar)
+    url = "https://openneuro.org/crn/data.bin"
+    file = DatasetFile(filename="data.bin", urls=[url], size=1000, id="data")
+    client = _make_dataset_client(bodies={})
+    client.get.return_value = _mock_response(chunk)
+
+    failures, _ = _run_download_files(tmp_path, client, [file])
+    assert reason in failures[0][1].reason
+    assert any(reason in msg and "Retrying" in msg for msg in caplog.messages)
+    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
+        _download._print_download_failures(failures)
+    for output in (capsys.readouterr().err, caplog.text):
+        assert reason in output
+        assert "storage.invalid" not in output and "fake" not in output
+
+
+@pytest.mark.parametrize(
     "url",
     [
         "https://[broken/file?token=fake",

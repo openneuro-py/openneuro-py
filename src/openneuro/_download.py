@@ -561,6 +561,13 @@ async def _attempt_download(
 
 
 _JSON_ERROR_LIMIT = 200
+_JSON_ERROR_REASONS = {
+    "busy": "Server busy",
+    "server busy": "Server busy",
+    "permission denied": "Permission denied",
+    "access denied": "Access denied",
+    "not found": "Not found",
+}
 
 
 def _check_json_error(data: bytes, remote_path: str) -> None:
@@ -570,9 +577,15 @@ def _check_json_error(data: bytes, remote_path: str) -> None:
     except (UnicodeDecodeError, json.JSONDecodeError):
         return
     if isinstance(payload, dict) and list(payload) == ["error"]:
-        raise _JSONErrorResponse(
-            f"Error downloading {remote_path}: got JSON error response"
-        )
+        # Even an unsigned URL may redirect to a signed one. Report only
+        # known categories, never the server's original text.
+        reason = f"Error downloading {remote_path}: got JSON error response"
+        error = payload["error"]
+        if isinstance(error, str):
+            category = _JSON_ERROR_REASONS.get(error.strip().casefold())
+            if category:
+                reason += f": {category}"
+        raise _JSONErrorResponse(reason)
 
 
 async def _read_restart_prefix(
