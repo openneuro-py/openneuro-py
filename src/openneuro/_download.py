@@ -184,10 +184,6 @@ class _ResumeState:
     """
 
     require_full_get: bool = False
-    # Remember which metadata request the server accepts across retries.
-    probe_method: Literal["head", "range", "get"] = "head"
-    # A retry may refresh the checksum, but must not silently lose it.
-    etag_md5: str | None = None
     # Bytes written by this run that are still part of the file.
     retained_bytes: int = 0
     # Keep full replacements on the same filesystem for an atomic rename.
@@ -198,12 +194,6 @@ class _ResumeState:
         if self.replacement_dir is not None:
             return Path(self.replacement_dir.name) / outfile.name
         return outfile
-
-    def remember_etag(self, response: niquests.Response) -> None:
-        """Keep the last usable MD5 if a retry omits it or returns a multipart ETag."""
-        etag = (response.headers.get("etag") or "").strip('"')
-        if re.fullmatch(r"[0-9a-fA-F]{32}", etag):
-            self.etag_md5 = etag.lower()
 
 
 def _valid_content_range(value: str | None, *, offset: int, size: int) -> bool:
@@ -326,7 +316,6 @@ class _DownloadStats:
     n_bytes: int = 0
 
 
-_MAX_CONCURRENT_HEAD_REQUESTS = 50
 _MAX_CONCURRENT_FILE_VERIFICATIONS = 4
 
 # GraphQL endpoint and queries.
@@ -430,11 +419,8 @@ _OPENNEURO_DOI_RE = re.compile(
 )
 _NEMAR_DOI_RE = re.compile(r"^10\.82901/nemar\.on(?P<number>\d+)(?:\.v.+)?$")
 
-#: Size at or above which an OpenNeuro file is likely to have been uploaded to
-#: S3 in multiple parts, making its `ETag` a digest-of-digests rather than an
-#: MD5 of the contents — and so useless for verification.
-#:
-#: Only triggers a NEMAR lookup for files without a usable snapshot checksum.
+#: Minimum size for triggering an automatic NEMAR lookup when a file
+#: lacks a usable snapshot checksum.
 #:
 #: 1 GiB matches OpenNeuro's observed part size: across ds000117, ds000246,
 #: ds002578, ds004317, and ds005398, the largest single-part file was 929.6 MB
@@ -700,7 +686,6 @@ async def _download_file(
     max_retries: int,
     retry_backoff: float,
     semaphore: asyncio.Semaphore,
-    head_semaphore: asyncio.Semaphore,
     verification_semaphore: asyncio.Semaphore,
     cooldown: _HostCooldown,
     query_str: str,
@@ -712,6 +697,15 @@ async def _download_file(
     debug_hint: str | None = None,
 ) -> None:
     """Download an individual file, retrying on transient errors."""
+    # Use the same metadata on every attempt. Git blob hashes need a size prefix.
+    expected_checksum: Checksum | None = None
+    if (
+        verify_hash
+        and checksum is not None
+        and checksum_algorithm is not None
+        and (checksum_algorithm != "git" or remote_file_size is not None)
+    ):
+        expected_checksum = checksum, checksum_algorithm
     resume = _ResumeState()
     try:
         for attempt in range(max_retries + 1):
@@ -722,10 +716,9 @@ async def _download_file(
                     remote_file_size=remote_file_size,
                     outfile=resume.download_path(outfile),
                     remote_path=remote_path,
-                    verify_hash=verify_hash,
+                    expected_checksum=expected_checksum,
                     verify_size=verify_size,
                     semaphore=semaphore,
-                    head_semaphore=head_semaphore,
                     verification_semaphore=verification_semaphore,
                     cooldown=cooldown,
                     retry_backoff=retry_backoff,
@@ -734,8 +727,6 @@ async def _download_file(
                     overall_task=overall_task,
                     is_retry=attempt > 0,
                     resume=resume,
-                    checksum=checksum,
-                    checksum_algorithm=checksum_algorithm,
                     debug_hint=debug_hint,
                 )
                 if resume.replacement_dir is not None:
@@ -744,6 +735,17 @@ async def _download_file(
                 if num_bytes is not None:
                     stats.n_files += 1
                     stats.n_bytes += num_bytes
+                if verify_hash and expected_checksum is None:
+                    if num_bytes is None:
+                        detail = "Skipped existing file based on size alone."
+                    elif verify_size and remote_file_size is not None:
+                        detail = "Only the file size was verified."
+                    else:
+                        detail = "Neither the file size nor the contents were verified."
+                    cprint(
+                        f"No usable checksum for {remote_path}. {detail}",
+                        level=logging.WARNING,
+                    )
                 return
             except _RetryableError as err:
                 retry_reason = err.retry_reason
@@ -788,10 +790,9 @@ async def _attempt_download(
     remote_file_size: int | None,
     outfile: Path,
     remote_path: str,
-    verify_hash: bool,
+    expected_checksum: Checksum | None,
     verify_size: bool,
     semaphore: asyncio.Semaphore,
-    head_semaphore: asyncio.Semaphore,
     verification_semaphore: asyncio.Semaphore,
     cooldown: _HostCooldown,
     retry_backoff: float,
@@ -800,8 +801,6 @@ async def _attempt_download(
     overall_task: TaskID,
     is_retry: bool,
     resume: _ResumeState,
-    checksum: str | None = None,
-    checksum_algorithm: ChecksumAlgorithm | None = None,
     debug_hint: str | None = None,
 ) -> int | None:
     """Return bytes downloaded across attempts, or None for a local skip."""
@@ -823,8 +822,7 @@ async def _attempt_download(
     # The OpenNeuro servers are sometimes very slow to respond, so use a
     # gigantic timeout for those. niquests applies the timeout to connecting
     # and reading only; tasks may legitimately wait a long time for a
-    # connection from the shared session's pool, and the semaphores are the
-    # sole concurrency throttle.
+    # connection from the shared session's pool.
     if url.startswith((_openneuro_url_prefix, _nemar.NEMAR_DATA_URL)):
         timeout = 60
     else:
@@ -860,58 +858,14 @@ async def _attempt_download(
             raise error
         return response
 
-    # Git blob hashing needs the size for its length prefix.
-    if (
-        checksum is None
-        or checksum_algorithm is None
-        or (checksum_algorithm == "git" and remote_file_size is None)
-    ):
-        checksum = None
-        checksum_algorithm = "md5"
-    use_etag = verify_hash and checksum is None
-
-    # Probe only when an ETag could let us skip a GET. Otherwise the data
-    # response itself supplies the ETag, including on retries and resumes.
-    if complete and use_etag and resume.etag_md5 is None:
-        try:
-            async with cooldown.slot(url, head_semaphore) as before_request:
-                if resume.probe_method == "head":
-                    response = await client.head(
-                        url, headers=user_agent_header, timeout=timeout
-                    )
-                    if error := retry_error(response):
-                        raise error
-                    if response.status_code == 403:
-                        # S3 pre-signed GET URLs may reject HEAD (gh-385).
-                        resume.probe_method = "range"
-                if resume.probe_method == "range":
-                    # A one-byte GET returns the same headers, including the ETag.
-                    response = await get({**user_agent_header, "Range": "bytes=0-0"})
-                    if response.status_code == 416:
-                        # An empty object has no satisfiable byte range.
-                        resume.probe_method = "get"
-                    await response.close()
-                if resume.probe_method == "get":
-                    response = await get(user_agent_header)
-                    await response.close()
-                if not response.ok:
-                    raise _DownloadError(
-                        reason=f"HEAD request failed with HTTP {response.status_code}",
-                        hint=hint,
-                        url=url,
-                    )
-                resume.remember_etag(response)
-        except allowed_retry_exceptions as exc:
-            raise _RetryableError(retry_reason=retry_reason_for_exception(exc)) from exc
-
     request_headers: dict[str, str] = user_agent_header.copy()
     request_headers["Accept-Encoding"] = ""  # Disable compression
 
     mode: Literal["ab", "wb"] = "wb"
     if complete:
-        remote_file_hash = resume.etag_md5 if use_etag else checksum
         mismatch = False
-        if verify_hash and remote_file_hash is not None:
+        if expected_checksum is not None:
+            remote_file_hash, checksum_algorithm = expected_checksum
             async with verification_semaphore:
                 hash_ = await _hash_local_file_async(
                     outfile, checksum_algorithm, size=remote_file_size
@@ -1006,12 +960,10 @@ async def _attempt_download(
                     desc=desc,
                     local_file_size=local_file_size,
                     remote_file_size=remote_file_size,
-                    remote_file_hash=checksum,
-                    verify_hash=verify_hash,
+                    expected_checksum=expected_checksum,
                     verify_size=verify_size,
                     progress=progress,
                     overall_task=overall_task,
-                    hash_algorithm=checksum_algorithm,
                 )
             finally:
                 await response.close()
@@ -1074,12 +1026,10 @@ async def _retrieve_and_write_to_disk(
     desc: str,
     local_file_size: int,
     remote_file_size: int | None,
-    remote_file_hash: str | None,
-    verify_hash: bool,
+    expected_checksum: Checksum | None,
     verify_size: bool,
     progress: Progress,
     overall_task: TaskID,
-    hash_algorithm: ChecksumAlgorithm = "md5",
 ) -> int:
     """Return bytes retained from this and earlier attempts of the same run."""
     restarting = mode == "wb" and local_file_size > 0
@@ -1092,14 +1042,9 @@ async def _retrieve_and_write_to_disk(
             expected_size=remote_file_size if verify_size else None,
         )
 
-    # A rejected restart must not change the checksum of the retained prefix.
-    previous_etag = resume.etag_md5
-    if verify_hash and remote_file_hash is None:
-        resume.remember_etag(response)
-        remote_file_hash = resume.etag_md5
-
     hash = None
-    if verify_hash and remote_file_hash is not None:
+    if expected_checksum is not None:
+        remote_file_hash, hash_algorithm = expected_checksum
         if mode == "ab":
             hash = await _hash_local_file_async(
                 outfile, hash_algorithm, size=remote_file_size
@@ -1157,8 +1102,6 @@ async def _retrieve_and_write_to_disk(
             except OSError:
                 pass
             except _JSONErrorResponse:
-                # The ETag describes the error payload, not the file.
-                resume.etag_md5 = previous_etag
                 discard_response()
                 raise
 
@@ -1287,8 +1230,6 @@ async def _download_files(
     # Semaphore (counter) to limit maximum number of concurrent download
     # coroutines.
     semaphore = asyncio.Semaphore(max_concurrent_downloads)
-    # Fallback ETag probes have their own limit so they don't block downloads.
-    head_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_HEAD_REQUESTS)
     verification_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_FILE_VERIFICATIONS)
     cooldown = _HostCooldown()
     normalized_query_str = " ".join(shlex.split(query_str, posix=False))
@@ -1328,21 +1269,17 @@ async def _download_files(
         )
 
     total_bytes = sum(fi.size or 0 for fi in file_infos)
-    # A single session shared by all download tasks, so open connections are
-    # bounded by the pool size instead of the file count. The pool is sized to
-    # never throttle below the semaphores: it bounds sockets per host, while
-    # the semaphores remain the sole queuing mechanism.
-    connection_bound = max_concurrent_downloads + _MAX_CONCURRENT_HEAD_REQUESTS
+    # Cache both the redirecting origin and its destination even when
+    # downloading one file at a time. pool_maxsize applies per origin.
     async with niquests.AsyncSession(
-        pool_connections=connection_bound,
-        pool_maxsize=connection_bound,
+        pool_connections=max(2, max_concurrent_downloads),
+        pool_maxsize=max_concurrent_downloads,
         # Race IPv6/IPv4 connections (RFC 8305) so a broken stack (e.g.,
         # non-working IPv6) does not stall or fail downloads.
         happy_eyeballs=True,
     ) as client:
         # Restricted datasets need the API token on the file requests too, not
-        # just on the GraphQL query that hands out the URLs (gh-367): OpenNeuro
-        # answers an unauthenticated HEAD of a restricted object with HTTP 403.
+        # just on the GraphQL query that hands out the URLs (gh-367).
         # The jar is domain-scoped, so pre-signed S3 URLs never see the token.
         client.cookies.update(_auth_cookies())
         with _make_progress() as progress:
@@ -1359,7 +1296,6 @@ async def _download_files(
                     max_retries=max_retries,
                     retry_backoff=retry_backoff,
                     semaphore=semaphore,
-                    head_semaphore=head_semaphore,
                     verification_semaphore=verification_semaphore,
                     cooldown=cooldown,
                     query_str=normalized_query_str,
@@ -1698,8 +1634,8 @@ def download(
 
         OpenNeuro downloads use snapshot checksums (git-annex MD5 or SHA-256,
         or Git blob SHA-1), including for multipart uploads. If no usable
-        checksum is available, a single-part S3 MD5 `ETag` is the fallback.
-        Without either, only the optional size check remains.
+        checksum is available, the downloader warns and can only verify
+        the size when it is known and size checking is enabled.
 
         - `"auto"` (default) consults NEMAR only when a selected file of at
           least 1 GiB lacks a usable snapshot checksum. Its manifest fills
