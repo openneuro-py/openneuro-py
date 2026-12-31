@@ -713,15 +713,21 @@ def test_signed_url_diagnostics(
         assert reason in caplog.text and name in caplog.text
 
 
-def test_malformed_download_url(capsys):
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://[broken/file?token=fake",
+        "https://fakeuser:fake/pass@storage.invalid/privatekey",
+    ],
+)
+def test_malformed_download_url(capsys, url):
     """A malformed host must neither hide the original error nor leak the URL."""
-    error = _download._DownloadError(
-        reason="ValueError", hint="", url="https://[broken/file?token=fake"
-    )
+    error = _download._DownloadError(reason="ValueError", hint="", url=url)
     with pytest.raises(RuntimeError, match="Failed to download 1 file"):
         _download._print_download_failures([("data.bin", error)])
     summary = capsys.readouterr().err
     assert "data.bin" in summary and "ValueError" in summary
+    assert "Host:" not in summary
     assert "broken" not in summary and "fake" not in summary
 
 

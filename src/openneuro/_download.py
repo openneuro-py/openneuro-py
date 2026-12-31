@@ -229,7 +229,11 @@ class _DownloadError(Exception):
         # when the failure was caused by a malformed address.
         self.host = None
         with contextlib.suppress(ValueError):
-            self.host = urlsplit(url).hostname
+            parts = urlsplit(url)
+            # Port validation is lazy. A slash in userinfo can otherwise
+            # leave a username masquerading as the host in "user:pass".
+            _ = parts.port
+            self.host = parts.hostname
 
 
 def _unexpected_failure_reason(exc: BaseException) -> str:
