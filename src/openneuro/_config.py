@@ -3,6 +3,7 @@ import json
 import os
 import stat
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal, TypedDict, get_args
 
 import platformdirs
@@ -12,7 +13,6 @@ from openneuro._console import cprint
 CONFIG_DIR = Path(
     platformdirs.user_config_dir(appname="openneuro-py", appauthor=False, roaming=True)
 )
-CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_PATH = CONFIG_DIR / "config.json"
 BASE_URL = "https://openneuro.org/"
 
@@ -82,9 +82,19 @@ def init_config() -> None:
         "apikey": api_key,
     }
 
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
-    os.chmod(CONFIG_PATH, stat.S_IRUSR | stat.S_IWUSR)
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the old credentials until the new file is complete and closed.
+    temp = NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=CONFIG_PATH.parent, delete=False
+    )
+    try:
+        with temp:
+            Path(temp.name).chmod(stat.S_IRUSR | stat.S_IWUSR)
+            json.dump(config, temp, indent=2)
+        os.replace(temp.name, CONFIG_PATH)
+    except BaseException:
+        Path(temp.name).unlink(missing_ok=True)
+        raise
 
 
 def load_config() -> dict[str, str]:

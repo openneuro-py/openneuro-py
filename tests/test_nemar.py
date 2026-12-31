@@ -7,12 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from openneuro import _download, _http, _nemar
+from openneuro import _download, _http, _metadata, _nemar
 from openneuro._download import (
     _apply_nemar_checksums,
     _get_local_tag,
     _make_hasher,
-    _make_nemar_debug_hint,
 )
 from openneuro._models import DatasetFile, Snapshot
 from openneuro._nemar import (
@@ -627,7 +626,7 @@ def test_nemar_debug_hint_uses_resolvable_coordinates():
     a hint containing `<dataset>`/`<version>` placeholders invites the reader to
     substitute the OpenNeuro ones and land on a 404.
     """
-    hint = _make_nemar_debug_hint("ds004840")
+    hint = _metadata.debug_hint(dataset_id="ds004840", tag="1.0.1", source="nemar")
 
     assert "https://data.nemar.org/on004840/" in hint
     # Never the OpenNeuro ID as a NEMAR path segment...
@@ -652,7 +651,7 @@ def test_nemar_debug_hint_reaches_failures(tmp_path: Path, capsys):
 
     with (
         patch.object(_download, "_attempt_download", _fail),
-        patch.object(_download, "_get_download_metadata", return_value=snapshot),
+        patch.object(_nemar, "get_metadata", return_value=snapshot),
         patch.object(_download, "_get_local_tag", return_value=None),
         pytest.raises(RuntimeError, match="Failed to download"),
     ):
@@ -665,4 +664,4 @@ def test_nemar_debug_hint_reaches_failures(tmp_path: Path, capsys):
         )
     err = capsys.readouterr().err
     assert "https://data.nemar.org/on004840/" in err
-    assert _download.gql_url not in err
+    assert _metadata.gql_url not in err

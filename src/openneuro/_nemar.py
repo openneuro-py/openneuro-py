@@ -3,7 +3,7 @@
 NEMAR (<https://nemar.org>) is a partner archive at UC San Diego that mirrors
 every publicly released EEG, MEG, and iEEG dataset from OpenNeuro. Some dataset
 metadata differs. This module translates NEMAR's data API into the same
-`Snapshot` that `_download._get_download_metadata` builds from OpenNeuro's
+`Snapshot` that `_metadata.get_snapshot` builds from OpenNeuro's
 GraphQL API. Everything downstream — globbing, resuming, hashing, retrying —
 is shared.
 
@@ -95,7 +95,7 @@ def _get_json(
 ) -> Any:
     """GET a JSON document from NEMAR, retrying transient failures.
 
-    Shares `retry_sync` with `_download._retry_request` so that a flaky
+    Shares `retry_sync` with `_metadata._retry_request` so that a flaky
     connection behaves the same whichever source is in use.
     """
 

@@ -3,11 +3,7 @@
 The flow is roughly:
 
 download
-  _get_download_metadata
-    _get_openneuro_metadata      (source="openneuro")
-      _check_snapshot_exists
-          _safe_query
-    _nemar.get_metadata          (source="nemar")
+  _metadata.get_snapshot
   _get_local_tag
   _planning.select_files
     _glob.glob_filter
@@ -26,8 +22,6 @@ import hashlib
 import json
 import logging
 import re
-import shlex
-import string
 import tempfile
 import threading
 import time
@@ -45,8 +39,6 @@ from urllib.parse import urlsplit
 
 import aiofiles
 import niquests
-from niquests.cookies import RequestsCookieJar
-from pydantic import ValidationError
 from rich.markup import escape
 from rich.progress import (
     BarColumn,
@@ -59,23 +51,23 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from openneuro import __version__, _nemar, _planning
-from openneuro._config import Source, get_source, get_token, init_config
+from openneuro import __version__, _metadata, _nemar, _planning
+from openneuro._config import Source, get_source, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
 from openneuro._console import unicode_ok as unicode_ok
 from openneuro._http import (
+    OPENNEURO_URL_PREFIX,
     RetryReason,
     allowed_retry_codes,
     allowed_retry_exceptions,
+    auth_cookies,
     failed_after,
-    request_metadata,
     retry_reason_for_exception,
     retry_reason_for_status,
-    retry_sync,
 )
 from openneuro._http import user_agent_header as user_agent_header
-from openneuro._models import Checksum, ChecksumAlgorithm, DatasetFile, Snapshot
+from openneuro._models import Checksum, ChecksumAlgorithm, DatasetFile
 
 
 def login() -> None:
@@ -316,98 +308,25 @@ class _DownloadStats:
     n_bytes: int = 0
 
 
+@dataclasses.dataclass(frozen=True)
+class _DownloadContext:
+    """Resources and settings shared by all files in one download."""
+
+    client: niquests.AsyncSession
+    semaphore: asyncio.Semaphore
+    verification_semaphore: asyncio.Semaphore
+    cooldown: _HostCooldown
+    progress: Progress
+    overall_task: TaskID
+    verify_hash: bool
+    verify_size: bool
+    max_retries: int
+    retry_backoff: float
+    stats: _DownloadStats
+    debug_hint: str
+
+
 _MAX_CONCURRENT_FILE_VERIFICATIONS = 4
-
-# GraphQL endpoint and queries.
-
-_openneuro_host = "openneuro.org"
-_openneuro_url_prefix = f"https://{_openneuro_host}/crn/"
-gql_url = f"{_openneuro_url_prefix}graphql"
-
-dataset_query_template = string.Template(
-    """
-    query {
-        dataset(id: "$dataset_id") {
-            latestSnapshot {
-                id
-                files(recursive: true) {
-                    filename
-                    urls
-                    size
-                    annexed
-                    directory
-                    id
-                }
-            }
-        }
-    }
-"""
-)
-
-all_snapshots_query_template = string.Template(
-    """
-    query {
-        dataset(id: "$dataset_id") {
-            snapshots {
-                id
-            }
-        }
-    }
-"""
-)
-
-snapshot_query_template = string.Template(
-    """
-    query {
-        snapshot(datasetId: "$dataset_id", tag: "$tag") {
-            id
-            files(recursive: true) {
-                filename
-                urls
-                size
-                annexed
-                directory
-                id
-            }
-        }
-    }
-"""
-)
-
-
-_debug_hint_template = string.Template(
-    "If this is unexpected:\n\n"
-    f"1. Navigate to {gql_url}\n"
-    "2. Enter and run the operation: `$query_str`\n"
-    '3. In the Response, try to manually download the "urls" for the '
-    "failing files listed above.\n\n"
-    "If the download fails, open a GitHub issue like "
-    "https://github.com/OpenNeuroOrg/openneuro/issues/3145"
-)
-
-
-def _make_nemar_debug_hint(dataset_id: str) -> str:
-    """Build the dataset-level debug hint for a NEMAR download.
-
-    The URL is spelled out rather than left as placeholders: NEMAR addresses
-    this dataset by its own ID (`on…`, not the `ds…` the caller passed) and by
-    its own version numbering (not the OpenNeuro tag), so a hint the reader has
-    to fill in themselves would send them to a 404. Pointing at the dataset
-    landing page also sidesteps the version entirely — it lists every version
-    together with its `manifest_url`.
-    """
-    nemar_id = _nemar.to_nemar_id(dataset_id)
-    return (
-        "If this is unexpected:\n\n"
-        f"1. Navigate to {_nemar.NEMAR_DATA_URL}/{nemar_id}/ — NEMAR mirrors "
-        f"{dataset_id} as {nemar_id}, and this lists each version it holds "
-        'along with a "manifest_url" (relative to '
-        f"{_nemar.NEMAR_DATA_URL}).\n"
-        '2. Open that manifest and try to manually download the "bytes_url" '
-        "for the failing files listed above.\n\n"
-        'You can also pass source="openneuro" to download the same data from '
-        "OpenNeuro instead."
-    )
 
 
 # `DatasetDOI` as written by OpenNeuro, e.g. "10.18112/openneuro.ds000117.v1.1.0",
@@ -420,348 +339,74 @@ _OPENNEURO_DOI_RE = re.compile(
 _NEMAR_DOI_RE = re.compile(r"^10\.82901/nemar\.on(?P<number>\d+)(?:\.v.+)?$")
 
 
-def _auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
-    """Return the API-token cookie jar, or an empty jar when not logged in.
-
-    The cookie is scoped to ``openneuro.org`` rather than left domain-less (as a
-    plain ``dict`` of cookies would be), so that cookielib refuses to attach it
-    to any other host. That matters because a file's ``urls`` may point at
-    pre-signed ``s3.amazonaws.com`` links, and because the OpenNeuro endpoints
-    are free to start redirecting elsewhere: the token must never ride along.
-    """
-    jar = RequestsCookieJar()
-    try:
-        token = get_token()
-    except ValueError:
-        return jar  # No login
-    jar.set("accessToken", token, domain=_openneuro_host, path="/")
-    if announce:
-        cprint("🍪 Using API token to log in")
-    return jar
-
-
-def _safe_query(
-    query: str, *, timeout: float | None = None
-) -> tuple[dict[str, Any] | None, RetryReason | None]:
-    """Run a GraphQL query, returning the JSON or why it is worth retrying."""
-    cookies = _auth_cookies(announce=True)
-
-    response, reason = request_metadata(
-        lambda client: client.post(
-            gql_url,
-            json={"query": query},
-            timeout=timeout,
-            headers=user_agent_header,
-            cookies=cookies,
-            stream=True,
-        )
-    )
-    if response is None:
-        return None, reason
-
-    try:
-        response_json = response.json()
-    except json.JSONDecodeError:
-        raise RuntimeError(f"GraphQL request failed (HTTP {response.status_code})")
-
-    return response_json, None
-
-
-def _check_snapshot_exists(
-    *, dataset_id: str, tag: str, max_retries: int, retry_backoff: float
-) -> None:
-    query = all_snapshots_query_template.substitute(dataset_id=dataset_id)
-    response_json = _retry_request(
-        query,
-        what="fetching list of snapshots",
-        timeout=60.0,
-        max_retries=max_retries,
-        retry_backoff=retry_backoff,
-    )
-
-    raw_snapshots = response_json["data"]["dataset"]["snapshots"]
-    tags = [s["id"].replace(f"{dataset_id}:", "") for s in raw_snapshots]
-
-    if tag not in tags:
-        raise RuntimeError(
-            f'The requested snapshot with the tag "{tag}" '
-            f"does not exist for dataset {dataset_id}. "
-            f"Existing tags: {', '.join(tags)}"
-        )
-
-
-def _get_download_metadata(
-    *,
-    dataset_id: str,
-    tag: str | None = None,
-    source: Source = "openneuro",
-    max_retries: int,
-    retry_backoff: float = 0.5,
-    metadata_timeout: float = 15.0,
-) -> Snapshot:
-    """Retrieve dataset metadata required for the download.
-
-    Dispatches to whichever source was requested. Both return the same
-    `Snapshot`, so the rest of the download is source-agnostic.
-    """
-    if source == "nemar":
-        return _nemar.get_metadata(
-            dataset_id=dataset_id,
-            tag=tag,
-            max_retries=max_retries,
-            retry_backoff=retry_backoff,
-            metadata_timeout=metadata_timeout,
-        )
-    return _get_openneuro_metadata(
-        dataset_id=dataset_id,
-        tag=tag,
-        max_retries=max_retries,
-        retry_backoff=retry_backoff,
-        metadata_timeout=metadata_timeout,
-    )
-
-
-def _openneuro_checksum(file: DatasetFile) -> Checksum | None:
-    """Interpret OpenNeuro's snapshot ID, not arbitrary DatasetFile IDs."""
-    if file.directory is not False:
-        return None
-    if file.annexed is True:
-        match = re.fullmatch(
-            r"(MD5|SHA256)(E?)-s(0|[1-9][0-9]*)--([0-9a-fA-F]+)"
-            r"((?:\.[a-zA-Z0-9_+-]+)*)",
-            file.id,
-        )
-        if not match:
-            return None
-        backend, extended, size, digest, suffix = match.groups()
-        if suffix and not extended:
-            return None
-        if file.size is not None and size != str(file.size):
-            return None
-        if backend == "MD5" and len(digest) == 32:
-            return digest.lower(), "md5"
-        if backend == "SHA256" and len(digest) == 64:
-            return digest.lower(), "sha256"
-    elif file.annexed is False and file.size is not None and file.size >= 0:
-        # OpenNeuro reports ordinary symlinks with the link blob's OID but
-        # size zero. GraphQL exposes no symlink flag, so only accept the
-        # canonical empty blob at that size.
-        empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-        if file.size == 0:
-            return (file.id, "git") if file.id == empty_blob else None
-        if file.id in (empty_blob, "0" * 40):
-            return None
-        if re.fullmatch(r"[0-9a-f]{40}", file.id):
-            return file.id, "git"
-    return None
-
-
-def _get_openneuro_metadata(
-    *,
-    dataset_id: str,
-    tag: str | None = None,
-    max_retries: int,
-    retry_backoff: float = 0.5,
-    metadata_timeout: float = 15.0,
-) -> Snapshot:
-    """Retrieve dataset metadata from OpenNeuro's GraphQL API."""
-    if tag is None:
-        query = dataset_query_template.substitute(dataset_id=dataset_id)
-    else:
-        _check_snapshot_exists(
-            dataset_id=dataset_id,
-            tag=tag,
-            max_retries=max_retries,
-            retry_backoff=retry_backoff,
-        )
-        query = snapshot_query_template.substitute(dataset_id=dataset_id, tag=tag)
-
-    response_json = _retry_request(
-        query,
-        what=f"retrieving metadata for {dataset_id}",
-        timeout=metadata_timeout,
-        max_retries=max_retries,
-        retry_backoff=retry_backoff,
-    )
-    if tag is None:
-        raw = response_json["data"]["dataset"]["latestSnapshot"]
-    else:
-        raw = response_json["data"]["snapshot"]
-    try:
-        snapshot = Snapshot.model_validate(raw)
-    except ValidationError as e:
-        sanitized_details = json.dumps(
-            e.errors(include_input=False), indent=2, default=str
-        )
-        raise RuntimeError(
-            "The OpenNeuro API returned an unexpected response. "
-            "Please open an issue at "
-            "https://github.com/openneuro-py/openneuro-py/issues\n\n"
-            f"Validation details: {sanitized_details}"
-        ) from e
-
-    for file in snapshot.files:
-        if checksum := _openneuro_checksum(file):
-            file.checksum, file.checksum_algorithm = checksum
-    return snapshot
-
-
-def _retry_request(
-    query: str, *, what: str, timeout: float, max_retries: int, retry_backoff: float
-) -> dict[str, Any]:
-    def attempt() -> tuple[dict[str, Any] | None, RetryReason | None]:
-        response_json, retry_reason = _safe_query(query, timeout=timeout)
-        # Sometimes we do get a response, but it contains a gateway timeout error
-        # message (504 or 502 status code)
-        if response_json is not None and "errors" in response_json:
-            error_message = response_json["errors"][0]["message"]
-            if (
-                error_message.startswith(("504", "502", "connect ECONNREFUSED"))
-                or error_message.endswith("due to timeout")
-                or error_message == "fetch failed"
-            ):
-                return None, RetryReason(reason=f"Server error ({error_message})")
-        return response_json, retry_reason
-
-    response_json = retry_sync(
-        attempt, what=what, max_retries=max_retries, retry_backoff=retry_backoff
-    )
-    if response_json is None:
-        raise RuntimeError(f"Error when {what}.")
-    assert isinstance(response_json, dict)
-    if "errors" in response_json:
-        error_message = response_json["errors"][0]["message"]
-        if error_message == "You do not have access to read this dataset.":
-            try:
-                # Do we have an API token?
-                get_token()
-                raise RuntimeError(
-                    "We were not permitted to download "
-                    f"this dataset ({what}). Perhaps your user "
-                    "does not have access to it, or "
-                    "your API token is wrong."
-                )
-            except ValueError as e:
-                # We don't have an API token.
-                raise RuntimeError(
-                    "It seems that this is a restricted "
-                    f"dataset ({what}). However, your API token is "
-                    "not configured properly, so we could "
-                    f"not log you in. {e}"
-                )
-        else:
-            raise RuntimeError(f'Query failed when {what}: "{error_message}"')
-    return response_json
-
-
-def _resolve_hint(*, query_str: str, debug_hint: str | None) -> str:
-    """Return the dataset-level debug hint shown alongside failures.
-
-    NEMAR downloads pass their own hint; OpenNeuro downloads build one that
-    walks the user through re-running the GraphQL query by hand.
-    """
-    if debug_hint is not None:
-        return debug_hint
-    return _debug_hint_template.substitute(query_str=query_str)
-
-
-async def _download_file(
-    *,
-    client: niquests.AsyncSession,
-    url: str,
-    remote_file_size: int | None,
-    outfile: Path,
-    remote_path: str,
-    verify_hash: bool,
-    verify_size: bool,
-    max_retries: int,
-    retry_backoff: float,
-    semaphore: asyncio.Semaphore,
-    verification_semaphore: asyncio.Semaphore,
-    cooldown: _HostCooldown,
-    query_str: str,
-    progress: Progress,
-    overall_task: TaskID,
-    stats: _DownloadStats,
-    checksum: str | None = None,
-    checksum_algorithm: ChecksumAlgorithm | None = None,
-    debug_hint: str | None = None,
-) -> None:
+async def _download_file(*, info: _FileInfo, context: _DownloadContext) -> None:
     """Download an individual file, retrying on transient errors."""
     # Use the same metadata on every attempt. Git blob hashes need a size prefix.
     expected_checksum: Checksum | None = None
     if (
-        verify_hash
-        and checksum is not None
-        and checksum_algorithm is not None
-        and (checksum_algorithm != "git" or remote_file_size is not None)
+        context.verify_hash
+        and info.checksum is not None
+        and info.checksum_algorithm is not None
+        and (info.checksum_algorithm != "git" or info.size is not None)
     ):
-        expected_checksum = checksum, checksum_algorithm
+        expected_checksum = info.checksum, info.checksum_algorithm
+    retry_backoff = context.retry_backoff
     resume = _ResumeState()
     try:
-        for attempt in range(max_retries + 1):
+        for attempt in range(context.max_retries + 1):
             try:
                 num_bytes = await _attempt_download(
-                    client=client,
-                    url=url,
-                    remote_file_size=remote_file_size,
-                    outfile=resume.download_path(outfile),
-                    remote_path=remote_path,
+                    info=info,
+                    context=context,
                     expected_checksum=expected_checksum,
-                    verify_size=verify_size,
-                    semaphore=semaphore,
-                    verification_semaphore=verification_semaphore,
-                    cooldown=cooldown,
                     retry_backoff=retry_backoff,
-                    query_str=query_str,
-                    progress=progress,
-                    overall_task=overall_task,
                     is_retry=attempt > 0,
                     resume=resume,
-                    debug_hint=debug_hint,
                 )
                 if resume.replacement_dir is not None:
-                    resume.download_path(outfile).replace(outfile)
+                    resume.download_path(info.outfile).replace(info.outfile)
                     resume.retained_bytes = 0
                 if num_bytes is not None:
-                    stats.n_files += 1
-                    stats.n_bytes += num_bytes
-                if verify_hash and expected_checksum is None:
+                    context.stats.n_files += 1
+                    context.stats.n_bytes += num_bytes
+                if context.verify_hash and expected_checksum is None:
                     if num_bytes is None:
                         detail = "Skipped existing file based on size alone."
-                    elif verify_size and remote_file_size is not None:
+                    elif context.verify_size and info.size is not None:
                         detail = "Only the file size was verified."
                     else:
                         detail = "Neither the file size nor the contents were verified."
                     cprint(
-                        f"No usable checksum for {remote_path}. {detail}",
+                        f"No usable checksum for {info.remote_path}. {detail}",
                         level=logging.WARNING,
                     )
                 return
             except _RetryableError as err:
                 retry_reason = err.retry_reason
                 delay = retry_reason.delay(retry_backoff)
-                if attempt < max_retries:
+                if attempt < context.max_retries:
                     _write_retry(
-                        what=f"downloading {remote_path}",
+                        what=f"downloading {info.remote_path}",
                         reason=retry_reason.reason,
-                        retry=max_retries - attempt,
+                        retry=context.max_retries - attempt,
                         backoff=delay,
                     )
                     await asyncio.sleep(delay)
                     retry_backoff *= 2
                 else:
                     raise _DownloadError(
-                        reason=retry_reason.reason + failed_after(max_retries),
-                        hint=_resolve_hint(query_str=query_str, debug_hint=debug_hint),
-                        url=url,
+                        reason=retry_reason.reason + failed_after(context.max_retries),
+                        hint=context.debug_hint,
+                        url=info.url,
                     ) from (err.__cause__ or err)
     except _DownloadError as exc:
         # Report as soon as it is terminal: the end-of-run summary can be
         # hours away on a large dataset.
         cprint(
             _unicode(
-                f"Failed to download {remote_path}: {exc.reason}", emoji="❌", end=""
+                f"Failed to download {info.remote_path}: {exc.reason}",
+                emoji="❌",
+                end="",
             ),
             level=logging.WARNING,
         )
@@ -770,51 +415,35 @@ async def _download_file(
         if resume.replacement_dir is not None:
             # A failed replacement leaves no resumable bytes on disk.
             if resume.retained_bytes:
-                progress.update(overall_task, advance=-resume.retained_bytes)
+                context.progress.update(
+                    context.overall_task, advance=-resume.retained_bytes
+                )
             resume.replacement_dir.cleanup()
 
 
 async def _attempt_download(
     *,
-    client: niquests.AsyncSession,
-    url: str,
-    remote_file_size: int | None,
-    outfile: Path,
-    remote_path: str,
+    info: _FileInfo,
+    context: _DownloadContext,
     expected_checksum: Checksum | None,
-    verify_size: bool,
-    semaphore: asyncio.Semaphore,
-    verification_semaphore: asyncio.Semaphore,
-    cooldown: _HostCooldown,
     retry_backoff: float,
-    query_str: str,
-    progress: Progress,
-    overall_task: TaskID,
     is_retry: bool,
     resume: _ResumeState,
-    debug_hint: str | None = None,
 ) -> int | None:
     """Return bytes downloaded across attempts, or None for a local skip."""
-    hint = _resolve_hint(query_str=query_str, debug_hint=debug_hint)
+    outfile = resume.download_path(info.outfile)
     exists = outfile.exists()
     local_file_size = outfile.stat().st_size if exists else 0
-    complete = exists and local_file_size == remote_file_size
-    partial = remote_file_size is not None and 0 < local_file_size < remote_file_size
+    complete = exists and local_file_size == info.size
+    partial = info.size is not None and 0 < local_file_size < info.size
     if partial and not is_retry:
-        progress.update(overall_task, advance=local_file_size)
-    # For debugging purposes, if there is a problem with a specific file, lines like
-    # this can help (used for https://github.com/OpenNeuroOrg/openneuro/issues/3665):
-    #
-    # cprint(f"Downloading: {outfile.name} from {url}")
-    # cprint(f"Query:       {query_str}")
-    # if outfile.name == "lh.sphere":
-    #     raise RuntimeError(query_str)
+        context.progress.update(context.overall_task, advance=local_file_size)
 
     # The OpenNeuro servers are sometimes very slow to respond, so use a
     # gigantic timeout for those. niquests applies the timeout to connecting
     # and reading only; tasks may legitimately wait a long time for a
     # connection from the shared session's pool.
-    if url.startswith((_openneuro_url_prefix, _nemar.NEMAR_DATA_URL)):
+    if info.url.startswith((OPENNEURO_URL_PREFIX, _nemar.NEMAR_DATA_URL)):
         timeout = 60
     else:
         timeout = 5
@@ -827,16 +456,16 @@ async def _attempt_download(
         # even if this file is out of retries. Use our own backoff only when
         # the server didn't specify a wait.
         if reason.throttled:
-            cooldown.extend(
-                response.url or url,
+            context.cooldown.extend(
+                response.url or info.url,
                 retry_backoff if reason.retry_after is None else reason.retry_after,
             )
         return _RetryableError(retry_reason=reason)
 
     async def get(headers: dict[str, str]) -> niquests.AsyncResponse:
         # Since niquests 3.18.8, pre_request also runs on automatic redirects.
-        response = await client.get(
-            url,
+        response = await context.client.get(
+            info.url,
             headers=headers,
             timeout=timeout,
             stream=True,
@@ -857,9 +486,9 @@ async def _attempt_download(
         mismatch = False
         if expected_checksum is not None:
             remote_file_hash, checksum_algorithm = expected_checksum
-            async with verification_semaphore:
+            async with context.verification_semaphore:
                 hash_ = await _hash_local_file_async(
-                    outfile, checksum_algorithm, size=remote_file_size
+                    outfile, checksum_algorithm, size=info.size
                 )
             mismatch = hash_.hexdigest() != remote_file_hash
 
@@ -869,16 +498,16 @@ async def _attempt_download(
             if resume.retained_bytes:
                 # A previous GET wrote the entire file before a network error.
                 return resume.retained_bytes
-            progress.update(overall_task, advance=local_file_size)
+            context.progress.update(context.overall_task, advance=local_file_size)
             return None
     elif partial:
         desc = f"Resuming {outfile.name}"
         if not resume.require_full_get:
             request_headers["Range"] = f"bytes={local_file_size}-"
-    elif exists and remote_file_size is not None and local_file_size > remote_file_size:
+    elif exists and info.size is not None and local_file_size > info.size:
         # Local file is larger than remote – overwrite.
         desc = f"Re-downloading {outfile.name}: file size mismatch."
-    elif exists and remote_file_size is None:
+    elif exists and info.size is None:
         # Remote size unknown – re-download to be safe.
         desc = f"Re-downloading {outfile.name}: remote file size unknown."
     else:
@@ -887,20 +516,18 @@ async def _attempt_download(
 
     if exists and not partial and resume.retained_bytes:
         # Only discard bytes written and counted by this run.
-        progress.update(overall_task, advance=-local_file_size)
+        context.progress.update(context.overall_task, advance=-local_file_size)
         outfile.unlink()
         resume.retained_bytes = 0
         local_file_size = 0
 
     # Download under the network limit, separate from local verification.
     try:
-        async with cooldown.slot(url, semaphore) as before_request:
+        async with context.cooldown.slot(info.url, context.semaphore) as before_request:
             response = await get(request_headers)
             if "Range" in request_headers:
-                assert remote_file_size is not None
-                if _range_rejected(
-                    response, offset=local_file_size, size=remote_file_size
-                ):
+                assert info.size is not None
+                if _range_rejected(response, offset=local_file_size, size=info.size):
                     # The server will not serve this range, and asking again
                     # will not change that, so fall back to a full GET right
                     # away rather than spending a retry on it.
@@ -916,8 +543,8 @@ async def _attempt_download(
                 if not response.ok:
                     raise _DownloadError(
                         reason=f"HTTP {response.status_code} when trying to download",
-                        hint=hint,
-                        url=url,
+                        hint=context.debug_hint,
+                        url=info.url,
                     )
 
                 if partial:
@@ -930,7 +557,7 @@ async def _attempt_download(
                         # E.g. a 206 to the fallback GET, which had no Range.
                         resume.require_full_get = True
                         raise _RetryableError(
-                            f"Invalid Content-Range when resuming {remote_path}: "
+                            f"Invalid Content-Range when resuming {info.remote_path}: "
                             f"{response.headers.get('Content-Range')!r} "
                             f"(HTTP {response.status_code})"
                         )
@@ -945,16 +572,16 @@ async def _attempt_download(
                 return await _retrieve_and_write_to_disk(
                     response=response,
                     outfile=outfile,
-                    remote_path=remote_path,
+                    remote_path=info.remote_path,
                     mode=mode,
                     resume=resume,
                     desc=desc,
                     local_file_size=local_file_size,
-                    remote_file_size=remote_file_size,
+                    remote_file_size=info.size,
                     expected_checksum=expected_checksum,
-                    verify_size=verify_size,
-                    progress=progress,
-                    overall_task=overall_task,
+                    verify_size=context.verify_size,
+                    progress=context.progress,
+                    overall_task=context.overall_task,
                 )
             finally:
                 await response.close()
@@ -1212,10 +839,9 @@ async def _download_files(
     max_retries: int,
     retry_backoff: float,
     max_concurrent_downloads: int,
-    query_str: str,
     stats: _DownloadStats,
     dataset_id: str,
-    debug_hint: str | None = None,
+    debug_hint: str,
 ) -> list[tuple[str, _DownloadError]]:
     """Download files concurrently, returning a list of per-file failures."""
     # Semaphore (counter) to limit maximum number of concurrent download
@@ -1223,7 +849,6 @@ async def _download_files(
     semaphore = asyncio.Semaphore(max_concurrent_downloads)
     verification_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_FILE_VERIFICATIONS)
     cooldown = _HostCooldown()
-    normalized_query_str = " ".join(shlex.split(query_str, posix=False))
 
     # Collect file metadata before creating tasks so the overall progress
     # bar can be created first and passed to each coroutine.
@@ -1272,32 +897,25 @@ async def _download_files(
         # Restricted datasets need the API token on the file requests too, not
         # just on the GraphQL query that hands out the URLs (gh-367).
         # The jar is domain-scoped, so pre-signed S3 URLs never see the token.
-        client.cookies.update(_auth_cookies())
+        client.cookies.update(auth_cookies())
         with _make_progress() as progress:
             overall_task = progress.add_task("Overall", total=total_bytes)
+            context = _DownloadContext(
+                client=client,
+                semaphore=semaphore,
+                verification_semaphore=verification_semaphore,
+                cooldown=cooldown,
+                progress=progress,
+                overall_task=overall_task,
+                verify_hash=verify_hash,
+                verify_size=verify_size,
+                max_retries=max_retries,
+                retry_backoff=retry_backoff,
+                stats=stats,
+                debug_hint=debug_hint,
+            )
             download_tasks = [
-                _download_file(
-                    client=client,
-                    url=fi.url,
-                    remote_file_size=fi.size,
-                    outfile=fi.outfile,
-                    remote_path=fi.remote_path,
-                    verify_hash=verify_hash,
-                    verify_size=verify_size,
-                    max_retries=max_retries,
-                    retry_backoff=retry_backoff,
-                    semaphore=semaphore,
-                    verification_semaphore=verification_semaphore,
-                    cooldown=cooldown,
-                    query_str=normalized_query_str,
-                    progress=progress,
-                    overall_task=overall_task,
-                    stats=stats,
-                    checksum=fi.checksum,
-                    checksum_algorithm=fi.checksum_algorithm,
-                    debug_hint=debug_hint,
-                )
-                for fi in file_infos
+                _download_file(info=fi, context=context) for fi in file_infos
             ]
             remote_paths = [fi.remote_path for fi in file_infos]
             del file_infos
@@ -1693,7 +1311,7 @@ def download(
     target_dir = target_dir.expanduser().resolve()
 
     retry_backoff = 0.5  # seconds
-    metadata = _get_download_metadata(
+    metadata = _metadata.get_snapshot(
         dataset_id=dataset,
         tag=tag,
         source=source,
@@ -1756,10 +1374,6 @@ def download(
     if not console.is_jupyter:
         cprint("")  # Blank line before the progress bars (terminal only)
 
-    query_str = snapshot_query_template.safe_substitute(
-        tag=tag or "null",
-        dataset_id=dataset,
-    )
     stats = _DownloadStats()
     coroutine = _download_files(
         target_dir=target_dir,
@@ -1771,10 +1385,9 @@ def download(
         max_retries=max_retries,
         retry_backoff=retry_backoff,
         max_concurrent_downloads=max_concurrent_downloads,
-        query_str=query_str,
         stats=stats,
         dataset_id=dataset,
-        debug_hint=_make_nemar_debug_hint(dataset) if source == "nemar" else None,
+        debug_hint=_metadata.debug_hint(dataset_id=dataset, tag=tag, source=source),
     )
 
     # Block until the download actually finishes, even when a loop is already
