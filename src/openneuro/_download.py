@@ -1225,7 +1225,7 @@ def download(
     max_concurrent_downloads
         The maximum number of downloads to run in parallel.
     metadata_timeout
-        Positive, finite timeout in seconds for each metadata request.
+        Timeout in seconds for metadata queries.
     source
         Where to fetch the data from.
 

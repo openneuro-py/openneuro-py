@@ -82,7 +82,7 @@ def download_cli(
     metadata_timeout: Annotated[
         float,
         typer.Option(
-            help="Positive, finite timeout in seconds for each metadata request.",
+            help="Timeout in seconds for metadata queries.",
         ),
     ] = 15.0,
     source: Annotated[
