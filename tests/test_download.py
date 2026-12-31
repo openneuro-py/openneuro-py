@@ -1042,10 +1042,11 @@ def test_download_progress(tmp_path, capsys, cli, show_progress):
             )
             output = capsys.readouterr().err
 
+    output = " ".join(output.split())
     assert ("Overall" in output) is show_progress
     assert "downloading as needed" in output
     assert "No usable checksum" in output
-    assert "downloaded 1 file and 5 B" in " ".join(output.split())
+    assert "downloaded 1 file and 5 B" in output
     assert (tmp_path / "file").read_bytes() == b"hello"
 
 
