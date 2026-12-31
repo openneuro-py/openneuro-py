@@ -1812,27 +1812,123 @@ def test_rejected_restart_keeps_snapshot_checksum(tmp_path):
     assert not (tmp_path / "file").exists()
 
 
-@pytest.mark.parametrize("restart", [False, True])
-def test_json_file_without_size_verification(tmp_path: Path, restart: bool):
-    """The same checksummed file must work for both fresh and restarted GETs."""
-    body = b'{"error": 0.0123}'
-    target = tmp_path / "test.json"
-    if restart:
+@pytest.mark.parametrize("verify_size", [True, False])
+@pytest.mark.parametrize("transfer", ["fresh", "resume", "restart", "replace"])
+def test_verified_json_file(tmp_path: Path, transfer: str, verify_size: bool):
+    """A matching whole-file checksum takes precedence over the JSON heuristic."""
+    body = b'{"error": 0.1}'
+    target = tmp_path / "metrics.json"
+    if transfer in ("resume", "restart"):
         target.write_bytes(body[:5])
+    elif transfer == "replace":
+        target.write_bytes(b"x" * len(body))
     file = DatasetFile(
         filename=target.name,
-        urls=["https://example.org/test.json"],
+        urls=[f"https://example.org/{target.name}"],
         size=len(body),
         id="test",
-        checksum=hashlib.md5(body).hexdigest(),
-        checksum_algorithm="md5",
+        checksum=hashlib.sha256(body).hexdigest(),
+        checksum_algorithm="sha256",
     )
-    client = _make_dataset_client(bodies={target.name: body})
-    failures, _ = _run_download_files(
-        tmp_path, client, [file], verify_size=False, verify_hash=True, max_retries=0
-    )
+    client = _make_dataset_client(bodies={})
+    if transfer == "resume":
+        client.get.return_value = _mock_response(
+            body[5:], status=206, content_range=f"bytes 5-{len(body) - 1}/{len(body)}"
+        )
+    else:
+        client.get.return_value = _mock_response(body[:5], body[5:])
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(
+            tmp_path,
+            client,
+            [file],
+            verify_size=verify_size,
+            verify_hash=True,
+            max_retries=0,
+        )
     assert not failures
     assert target.read_bytes() == body
+    assert stats.n_bytes == (len(body) - 5 if transfer == "resume" else len(body))
+    assert progress.tasks[0].completed == len(body)
+
+
+@pytest.mark.parametrize(
+    "verify_hash, verify_size, extra_bytes, reason",
+    [
+        (False, True, 0, "JSON error response"),
+        (True, True, 0, "JSON error response"),
+        (True, True, 1, "JSON error response"),
+        (True, False, 0, "Hash mismatch"),
+    ],
+)
+@pytest.mark.parametrize("restart", [False, True])
+def test_unverified_json_error(
+    tmp_path: Path,
+    restart: bool,
+    verify_hash: bool,
+    verify_size: bool,
+    extra_bytes: int,
+    reason: str,
+):
+    """Only a verified whole file can override the JSON error heuristic."""
+    body = b'{"error":"busy"}'
+    # Even a matching digest must not excuse a short body or a disabled check.
+    expected = body if extra_bytes or not verify_hash else b"other"
+    target = tmp_path / "metrics.json"
+    if restart:
+        target.write_bytes(b"old")
+    file = DatasetFile(
+        filename=target.name,
+        urls=[f"https://example.org/{target.name}"],
+        size=len(body) + extra_bytes,
+        id="test",
+        checksum=hashlib.sha256(expected).hexdigest(),
+        checksum_algorithm="sha256",
+    )
+    client = _make_dataset_client(bodies={target.name: body})
+    failures, stats = _run_download_files(
+        tmp_path,
+        client,
+        [file],
+        verify_hash=verify_hash,
+        verify_size=verify_size,
+        max_retries=0,
+    )
+    assert reason in failures[0][1].reason
+    assert stats.n_bytes == 0
+    if restart:
+        assert target.read_bytes() == b"old"
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_restart_json_before_timeout(tmp_path: Path, matches: bool):
+    """Only an unverified JSON error should take precedence over a timeout."""
+    body = b'{"error": 0.1}'
+    target = tmp_path / "metrics.json"
+    target.write_bytes(body[:5])
+    file = DatasetFile(
+        filename=target.name,
+        urls=[f"https://example.org/{target.name}"],
+        size=len(body),
+        id="test",
+        checksum=hashlib.sha256(body if matches else b"other").hexdigest(),
+        checksum_algorithm="sha256",
+    )
+    client = _make_dataset_client(bodies={})
+    client.get.return_value = _mock_response(body[:5], body[5:], niquests.ReadTimeout())
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(
+            tmp_path, client, [file], verify_hash=True, max_retries=0
+        )
+    reason = "Request timed out" if matches else "JSON error response"
+    assert reason in failures[0][1].reason
+    assert target.read_bytes() == body[:5]
+    assert stats.n_bytes == 0
+    assert progress.tasks[0].completed == 5
 
 
 @pytest.mark.parametrize("timeout", [True, False])

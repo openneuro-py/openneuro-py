@@ -589,33 +589,20 @@ def _check_json_error(data: bytes, remote_path: str) -> None:
 
 
 async def _read_restart_prefix(
-    chunks: AsyncIterator[bytes], *, remote_path: str, expected_size: int | None
-) -> bytes:
-    """Keep the old file until a restart outgrows a JSON error or is complete."""
+    chunks: AsyncIterator[bytes], *, remote_path: str
+) -> tuple[bytes, Exception | None]:
+    """Buffer a possible JSON error along with any subsequent stream failure."""
     pending = b""
     try:
         async for chunk in chunks:
             pending += chunk
             if len(pending) >= _JSON_ERROR_LIMIT:
-                return pending
-    except allowed_retry_exceptions:
-        # Report a complete error even if the stream subsequently timed out.
-        if expected_size is not None:
-            _check_json_error(pending, remote_path)
-        raise
+                break
+    except allowed_retry_exceptions as exc:
+        return pending, exc
     if not pending:
         raise _RetryableError(f"Empty response when restarting {remote_path}")
-    # Like for fresh downloads, the JSON error check is tied to size
-    # verification: a real file such as {"error": 0.1} looks the same, so with
-    # verify_size=False the body is accepted (verify_hash can still catch it).
-    if expected_size is not None:
-        _check_json_error(pending, remote_path)
-        if len(pending) != expected_size:
-            raise _RetryableError(
-                f"Size mismatch for {remote_path}: expected {expected_size} bytes, "
-                f"but downloaded {len(pending)} bytes"
-            )
-    return pending
+    return pending, None
 
 
 async def _retrieve_and_write_to_disk(
@@ -636,14 +623,6 @@ async def _retrieve_and_write_to_disk(
     """Return bytes retained from this and earlier attempts of the same run."""
     restarting = mode == "wb" and local_file_size > 0
     chunks = aiter(await response.iter_content())
-    prefix = b""
-    if restarting:
-        prefix = await _read_restart_prefix(
-            chunks,
-            remote_path=remote_path,
-            expected_size=remote_file_size if verify_size else None,
-        )
-
     hash = None
     if expected_checksum is not None:
         remote_file_hash, hash_algorithm = expected_checksum
@@ -653,6 +632,45 @@ async def _retrieve_and_write_to_disk(
             )
         else:
             hash = _verification.make_hasher(hash_algorithm, size=remote_file_size)
+
+    def needs_json_check(size: int) -> bool:
+        # A verified file can itself look like an error, e.g. {"error": 0.1}.
+        if not verify_size or size >= _JSON_ERROR_LIMIT:
+            return False
+        return (
+            hash is None
+            or (remote_file_size is not None and size != remote_file_size)
+            or hash.hexdigest() != remote_file_hash
+        )
+
+    def hash_mismatch() -> _RetryableError | None:
+        if hash is None or (got := hash.hexdigest()) == remote_file_hash:
+            return None
+        return _RetryableError(
+            f"Hash mismatch for {remote_path}: expected {remote_file_hash}, got {got}"
+        )
+
+    prefix = b""
+    if restarting:
+        prefix, restart_error = await _read_restart_prefix(
+            chunks, remote_path=remote_path
+        )
+        if hash is not None:
+            hash.update(prefix)
+        if needs_json_check(len(prefix)):
+            _check_json_error(prefix, remote_path)
+        if restart_error is not None:
+            raise restart_error
+        if len(prefix) < _JSON_ERROR_LIMIT:
+            # We reached EOF. Validate the entire replacement before truncating
+            # the partial file; larger responses continue streaming as usual.
+            if verify_size and len(prefix) != remote_file_size:
+                raise _RetryableError(
+                    f"Size mismatch for {remote_path}: expected {remote_file_size} "
+                    f"bytes, but downloaded {len(prefix)} bytes"
+                )
+            if error := hash_mismatch():
+                raise error
 
     stream_error = None
     async with aiofiles.open(outfile, mode=mode) as f:
@@ -664,8 +682,6 @@ async def _retrieve_and_write_to_disk(
             resume.require_full_get = False
             progress.update(overall_task, advance=len(prefix) - local_file_size)
             local_file_size = len(prefix)
-            if hash is not None:
-                hash.update(prefix)
         # A transient per-file task that is removed once the file is done, so
         # completed downloads leave no leftover bars behind (gh-323).
         file_task = progress.add_task(
@@ -698,7 +714,7 @@ async def _retrieve_and_write_to_disk(
 
     if verify_size:
         local_file_size = outfile.stat().st_size
-        if not restarting and local_file_size < _JSON_ERROR_LIMIT:
+        if not restarting and needs_json_check(local_file_size):
             try:
                 _check_json_error(outfile.read_bytes(), remote_path)
             except OSError:
@@ -734,16 +750,11 @@ async def _retrieve_and_write_to_disk(
             f"{local_file_size} bytes"
         )
 
-    if hash is not None:
-        got = hash.hexdigest()
-        if got != remote_file_hash:
-            # Discard rejected bytes even on the last attempt. Otherwise a
-            # later run without a checksum could accept them by size alone.
-            discard_response()
-            raise _RetryableError(
-                f"Hash mismatch for {remote_path}: "
-                f"expected {remote_file_hash}, got {got}"
-            )
+    if error := hash_mismatch():
+        # Discard rejected bytes even on the last attempt. Otherwise a
+        # later run without a checksum could accept them by size alone.
+        discard_response()
+        raise error
 
     return resume.retained_bytes
 
