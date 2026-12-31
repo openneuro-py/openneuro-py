@@ -5,9 +5,8 @@ status messages so the two coordinate: messages printed with `cprint` are
 rendered *above* any live progress display instead of clobbering it.
 
 The message-formatting helpers live here too (rather than in `_download`) so
-that every module which talks to a remote host — `_download` and `_nemar`
-alike — can report progress and retries identically without importing one
-another.
+that metadata requests and file transfers can report progress and retries
+identically without importing one another.
 
 `cprint` is also where the command line interface and the Python API part ways
 (gh-141): the CLI sets `_RUNNING_FROM_CLI` and gets the printed output it

@@ -3,11 +3,7 @@
 The flow is roughly:
 
 download
-  _get_download_metadata
-    _get_openneuro_metadata      (source="openneuro")
-      _check_snapshot_exists
-          _safe_query
-    _nemar.get_metadata          (source="nemar")
+  _metadata.get_snapshot
   _get_local_tag
   _planning.select_files
     _glob.glob_filter
@@ -26,8 +22,6 @@ import hashlib
 import json
 import logging
 import re
-import shlex
-import string
 import tempfile
 import threading
 import time
@@ -45,8 +39,6 @@ from urllib.parse import urlsplit
 
 import aiofiles
 import niquests
-from niquests.cookies import RequestsCookieJar
-from pydantic import ValidationError
 from rich.markup import escape
 from rich.progress import (
     BarColumn,
@@ -59,23 +51,23 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from openneuro import __version__, _nemar, _planning
-from openneuro._config import Source, get_source, get_token, init_config
+from openneuro import __version__, _metadata, _nemar, _planning
+from openneuro._config import Source, get_source, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
 from openneuro._console import unicode_ok as unicode_ok
 from openneuro._http import (
+    OPENNEURO_URL_PREFIX,
     RetryReason,
     allowed_retry_codes,
     allowed_retry_exceptions,
+    auth_cookies,
     failed_after,
-    request_metadata,
     retry_reason_for_exception,
     retry_reason_for_status,
-    retry_sync,
 )
 from openneuro._http import user_agent_header as user_agent_header
-from openneuro._models import Checksum, ChecksumAlgorithm, DatasetFile, Snapshot
+from openneuro._models import Checksum, ChecksumAlgorithm, DatasetFile
 
 
 def login() -> None:
@@ -336,97 +328,6 @@ class _DownloadContext:
 
 _MAX_CONCURRENT_FILE_VERIFICATIONS = 4
 
-# GraphQL endpoint and queries.
-
-_openneuro_host = "openneuro.org"
-_openneuro_url_prefix = f"https://{_openneuro_host}/crn/"
-gql_url = f"{_openneuro_url_prefix}graphql"
-
-dataset_query_template = string.Template(
-    """
-    query {
-        dataset(id: "$dataset_id") {
-            latestSnapshot {
-                id
-                files(recursive: true) {
-                    filename
-                    urls
-                    size
-                    annexed
-                    directory
-                    id
-                }
-            }
-        }
-    }
-"""
-)
-
-all_snapshots_query_template = string.Template(
-    """
-    query {
-        dataset(id: "$dataset_id") {
-            snapshots {
-                id
-            }
-        }
-    }
-"""
-)
-
-snapshot_query_template = string.Template(
-    """
-    query {
-        snapshot(datasetId: "$dataset_id", tag: "$tag") {
-            id
-            files(recursive: true) {
-                filename
-                urls
-                size
-                annexed
-                directory
-                id
-            }
-        }
-    }
-"""
-)
-
-
-_debug_hint_template = string.Template(
-    "If this is unexpected:\n\n"
-    f"1. Navigate to {gql_url}\n"
-    "2. Enter and run the operation: `$query_str`\n"
-    '3. In the Response, try to manually download the "urls" for the '
-    "failing files listed above.\n\n"
-    "If the download fails, open a GitHub issue like "
-    "https://github.com/OpenNeuroOrg/openneuro/issues/3145"
-)
-
-
-def _make_nemar_debug_hint(dataset_id: str) -> str:
-    """Build the dataset-level debug hint for a NEMAR download.
-
-    The URL is spelled out rather than left as placeholders: NEMAR addresses
-    this dataset by its own ID (`on…`, not the `ds…` the caller passed) and by
-    its own version numbering (not the OpenNeuro tag), so a hint the reader has
-    to fill in themselves would send them to a 404. Pointing at the dataset
-    landing page also sidesteps the version entirely — it lists every version
-    together with its `manifest_url`.
-    """
-    nemar_id = _nemar.to_nemar_id(dataset_id)
-    return (
-        "If this is unexpected:\n\n"
-        f"1. Navigate to {_nemar.NEMAR_DATA_URL}/{nemar_id}/ — NEMAR mirrors "
-        f"{dataset_id} as {nemar_id}, and this lists each version it holds "
-        'along with a "manifest_url" (relative to '
-        f"{_nemar.NEMAR_DATA_URL}).\n"
-        '2. Open that manifest and try to manually download the "bytes_url" '
-        "for the failing files listed above.\n\n"
-        'You can also pass source="openneuro" to download the same data from '
-        "OpenNeuro instead."
-    )
-
 
 # `DatasetDOI` as written by OpenNeuro, e.g. "10.18112/openneuro.ds000117.v1.1.0",
 # and as rewritten by NEMAR, e.g. "10.82901/nemar.on000117" (optionally carrying
@@ -445,251 +346,6 @@ _NEMAR_DOI_RE = re.compile(r"^10\.82901/nemar\.on(?P<number>\d+)(?:\.v.+)?$")
 #: and the smallest multipart one 1175.0 MB, with part counts (`-3` at ~2.7 GB,
 #: `-4` at ~3.2 GB) consistent throughout.
 _MULTIPART_THRESHOLD = 1024**3
-
-
-def _auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
-    """Return the API-token cookie jar, or an empty jar when not logged in.
-
-    The cookie is scoped to ``openneuro.org`` rather than left domain-less (as a
-    plain ``dict`` of cookies would be), so that cookielib refuses to attach it
-    to any other host. That matters because a file's ``urls`` may point at
-    pre-signed ``s3.amazonaws.com`` links, and because the OpenNeuro endpoints
-    are free to start redirecting elsewhere: the token must never ride along.
-    """
-    jar = RequestsCookieJar()
-    try:
-        token = get_token()
-    except ValueError:
-        return jar  # No login
-    jar.set("accessToken", token, domain=_openneuro_host, path="/")
-    if announce:
-        cprint("🍪 Using API token to log in")
-    return jar
-
-
-def _safe_query(
-    query: str, *, timeout: float | None = None
-) -> tuple[dict[str, Any] | None, RetryReason | None]:
-    """Run a GraphQL query, returning the JSON or why it is worth retrying."""
-    cookies = _auth_cookies(announce=True)
-
-    response, reason = request_metadata(
-        lambda client: client.post(
-            gql_url,
-            json={"query": query},
-            timeout=timeout,
-            headers=user_agent_header,
-            cookies=cookies,
-            stream=True,
-        )
-    )
-    if response is None:
-        return None, reason
-
-    try:
-        response_json = response.json()
-    except json.JSONDecodeError:
-        raise RuntimeError(f"GraphQL request failed (HTTP {response.status_code})")
-
-    return response_json, None
-
-
-def _check_snapshot_exists(
-    *, dataset_id: str, tag: str, max_retries: int, retry_backoff: float
-) -> None:
-    query = all_snapshots_query_template.substitute(dataset_id=dataset_id)
-    response_json = _retry_request(
-        query,
-        what="fetching list of snapshots",
-        timeout=60.0,
-        max_retries=max_retries,
-        retry_backoff=retry_backoff,
-    )
-
-    raw_snapshots = response_json["data"]["dataset"]["snapshots"]
-    tags = [s["id"].replace(f"{dataset_id}:", "") for s in raw_snapshots]
-
-    if tag not in tags:
-        raise RuntimeError(
-            f'The requested snapshot with the tag "{tag}" '
-            f"does not exist for dataset {dataset_id}. "
-            f"Existing tags: {', '.join(tags)}"
-        )
-
-
-def _get_download_metadata(
-    *,
-    dataset_id: str,
-    tag: str | None = None,
-    source: Source = "openneuro",
-    max_retries: int,
-    retry_backoff: float = 0.5,
-    metadata_timeout: float = 15.0,
-) -> Snapshot:
-    """Retrieve dataset metadata required for the download.
-
-    Dispatches to whichever source was requested. Both return the same
-    `Snapshot`, so the rest of the download is source-agnostic.
-    """
-    if source == "nemar":
-        return _nemar.get_metadata(
-            dataset_id=dataset_id,
-            tag=tag,
-            max_retries=max_retries,
-            retry_backoff=retry_backoff,
-            metadata_timeout=metadata_timeout,
-        )
-    return _get_openneuro_metadata(
-        dataset_id=dataset_id,
-        tag=tag,
-        max_retries=max_retries,
-        retry_backoff=retry_backoff,
-        metadata_timeout=metadata_timeout,
-    )
-
-
-def _openneuro_checksum(file: DatasetFile) -> Checksum | None:
-    """Interpret OpenNeuro's snapshot ID, not arbitrary DatasetFile IDs."""
-    if file.directory is not False:
-        return None
-    if file.annexed is True:
-        match = re.fullmatch(
-            r"(MD5|SHA256)(E?)-s(0|[1-9][0-9]*)--([0-9a-fA-F]+)"
-            r"((?:\.[a-zA-Z0-9_+-]+)*)",
-            file.id,
-        )
-        if not match:
-            return None
-        backend, extended, size, digest, suffix = match.groups()
-        if suffix and not extended:
-            return None
-        if file.size is not None and size != str(file.size):
-            return None
-        if backend == "MD5" and len(digest) == 32:
-            return digest.lower(), "md5"
-        if backend == "SHA256" and len(digest) == 64:
-            return digest.lower(), "sha256"
-    elif file.annexed is False and file.size is not None and file.size >= 0:
-        # OpenNeuro reports ordinary symlinks with the link blob's OID but
-        # size zero. GraphQL exposes no symlink flag, so only accept the
-        # canonical empty blob at that size.
-        empty_blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
-        if file.size == 0:
-            return (file.id, "git") if file.id == empty_blob else None
-        if file.id in (empty_blob, "0" * 40):
-            return None
-        if re.fullmatch(r"[0-9a-f]{40}", file.id):
-            return file.id, "git"
-    return None
-
-
-def _get_openneuro_metadata(
-    *,
-    dataset_id: str,
-    tag: str | None = None,
-    max_retries: int,
-    retry_backoff: float = 0.5,
-    metadata_timeout: float = 15.0,
-) -> Snapshot:
-    """Retrieve dataset metadata from OpenNeuro's GraphQL API."""
-    if tag is None:
-        query = dataset_query_template.substitute(dataset_id=dataset_id)
-    else:
-        _check_snapshot_exists(
-            dataset_id=dataset_id,
-            tag=tag,
-            max_retries=max_retries,
-            retry_backoff=retry_backoff,
-        )
-        query = snapshot_query_template.substitute(dataset_id=dataset_id, tag=tag)
-
-    response_json = _retry_request(
-        query,
-        what=f"retrieving metadata for {dataset_id}",
-        timeout=metadata_timeout,
-        max_retries=max_retries,
-        retry_backoff=retry_backoff,
-    )
-    if tag is None:
-        raw = response_json["data"]["dataset"]["latestSnapshot"]
-    else:
-        raw = response_json["data"]["snapshot"]
-    try:
-        snapshot = Snapshot.model_validate(raw)
-    except ValidationError as e:
-        sanitized_details = json.dumps(
-            e.errors(include_input=False), indent=2, default=str
-        )
-        raise RuntimeError(
-            "The OpenNeuro API returned an unexpected response. "
-            "Please open an issue at "
-            "https://github.com/openneuro-py/openneuro-py/issues\n\n"
-            f"Validation details: {sanitized_details}"
-        ) from e
-
-    for file in snapshot.files:
-        if checksum := _openneuro_checksum(file):
-            file.checksum, file.checksum_algorithm = checksum
-    return snapshot
-
-
-def _retry_request(
-    query: str, *, what: str, timeout: float, max_retries: int, retry_backoff: float
-) -> dict[str, Any]:
-    def attempt() -> tuple[dict[str, Any] | None, RetryReason | None]:
-        response_json, retry_reason = _safe_query(query, timeout=timeout)
-        # Sometimes we do get a response, but it contains a gateway timeout error
-        # message (504 or 502 status code)
-        if response_json is not None and "errors" in response_json:
-            error_message = response_json["errors"][0]["message"]
-            if (
-                error_message.startswith(("504", "502", "connect ECONNREFUSED"))
-                or error_message.endswith("due to timeout")
-                or error_message == "fetch failed"
-            ):
-                return None, RetryReason(reason=f"Server error ({error_message})")
-        return response_json, retry_reason
-
-    response_json = retry_sync(
-        attempt, what=what, max_retries=max_retries, retry_backoff=retry_backoff
-    )
-    if response_json is None:
-        raise RuntimeError(f"Error when {what}.")
-    assert isinstance(response_json, dict)
-    if "errors" in response_json:
-        error_message = response_json["errors"][0]["message"]
-        if error_message == "You do not have access to read this dataset.":
-            try:
-                # Do we have an API token?
-                get_token()
-                raise RuntimeError(
-                    "We were not permitted to download "
-                    f"this dataset ({what}). Perhaps your user "
-                    "does not have access to it, or "
-                    "your API token is wrong."
-                )
-            except ValueError as e:
-                # We don't have an API token.
-                raise RuntimeError(
-                    "It seems that this is a restricted "
-                    f"dataset ({what}). However, your API token is "
-                    "not configured properly, so we could "
-                    f"not log you in. {e}"
-                )
-        else:
-            raise RuntimeError(f'Query failed when {what}: "{error_message}"')
-    return response_json
-
-
-def _resolve_hint(*, query_str: str, debug_hint: str | None) -> str:
-    """Return the dataset-level debug hint shown alongside failures.
-
-    NEMAR downloads pass their own hint; OpenNeuro downloads build one that
-    walks the user through re-running the GraphQL query by hand.
-    """
-    if debug_hint is not None:
-        return debug_hint
-    return _debug_hint_template.substitute(query_str=query_str)
 
 
 async def _download_file(*, info: _FileInfo, context: _DownloadContext) -> None:
@@ -796,7 +452,7 @@ async def _attempt_download(
     # gigantic timeout for those. niquests applies the timeout to connecting
     # and reading only; tasks may legitimately wait a long time for a
     # connection from the shared session's pool.
-    if info.url.startswith((_openneuro_url_prefix, _nemar.NEMAR_DATA_URL)):
+    if info.url.startswith((OPENNEURO_URL_PREFIX, _nemar.NEMAR_DATA_URL)):
         timeout = 60
     else:
         timeout = 5
@@ -1192,10 +848,9 @@ async def _download_files(
     max_retries: int,
     retry_backoff: float,
     max_concurrent_downloads: int,
-    query_str: str,
     stats: _DownloadStats,
     dataset_id: str,
-    debug_hint: str | None = None,
+    debug_hint: str,
 ) -> list[tuple[str, _DownloadError]]:
     """Download files concurrently, returning a list of per-file failures."""
     # Semaphore (counter) to limit maximum number of concurrent download
@@ -1203,7 +858,6 @@ async def _download_files(
     semaphore = asyncio.Semaphore(max_concurrent_downloads)
     verification_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_FILE_VERIFICATIONS)
     cooldown = _HostCooldown()
-    normalized_query_str = " ".join(shlex.split(query_str, posix=False))
 
     # Collect file metadata before creating tasks so the overall progress
     # bar can be created first and passed to each coroutine.
@@ -1252,7 +906,7 @@ async def _download_files(
         # Restricted datasets need the API token on the file requests too, not
         # just on the GraphQL query that hands out the URLs (gh-367).
         # The jar is domain-scoped, so pre-signed S3 URLs never see the token.
-        client.cookies.update(_auth_cookies())
+        client.cookies.update(auth_cookies())
         with _make_progress() as progress:
             overall_task = progress.add_task("Overall", total=total_bytes)
             context = _DownloadContext(
@@ -1267,9 +921,7 @@ async def _download_files(
                 max_retries=max_retries,
                 retry_backoff=retry_backoff,
                 stats=stats,
-                debug_hint=_resolve_hint(
-                    query_str=normalized_query_str, debug_hint=debug_hint
-                ),
+                debug_hint=debug_hint,
             )
             download_tasks = [
                 _download_file(info=fi, context=context) for fi in file_infos
@@ -1673,7 +1325,7 @@ def download(
     target_dir = target_dir.expanduser().resolve()
 
     retry_backoff = 0.5  # seconds
-    metadata = _get_download_metadata(
+    metadata = _metadata.get_snapshot(
         dataset_id=dataset,
         tag=tag,
         source=source,
@@ -1747,10 +1399,6 @@ def download(
     if not console.is_jupyter:
         cprint("")  # Blank line before the progress bars (terminal only)
 
-    query_str = snapshot_query_template.safe_substitute(
-        tag=tag or "null",
-        dataset_id=dataset,
-    )
     stats = _DownloadStats()
     coroutine = _download_files(
         target_dir=target_dir,
@@ -1762,10 +1410,9 @@ def download(
         max_retries=max_retries,
         retry_backoff=retry_backoff,
         max_concurrent_downloads=max_concurrent_downloads,
-        query_str=query_str,
         stats=stats,
         dataset_id=dataset,
-        debug_hint=_make_nemar_debug_hint(dataset) if source == "nemar" else None,
+        debug_hint=_metadata.debug_hint(dataset_id=dataset, tag=tag, source=source),
     )
 
     # Block until the download actually finishes, even when a loop is already

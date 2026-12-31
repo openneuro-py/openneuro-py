@@ -2,7 +2,7 @@
 
 Only the inner payload objects (snapshots, files) are modeled here.
 The outer GraphQL response envelope (`{"data": {"dataset": ...}}`) is
-traversed with plain dict access in the download module.
+traversed with plain dict access in `_metadata`.
 
 OpenNeuro snapshot file IDs and NEMAR manifests can both provide checksums.
 """

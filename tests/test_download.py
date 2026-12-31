@@ -9,7 +9,6 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,7 +19,7 @@ from rich.progress import Progress, TaskID
 
 import openneuro
 import openneuro._config
-from openneuro import _download, _http
+from openneuro import _download, _http, _metadata
 from openneuro._download import (
     _download_file,
     _format_size,
@@ -189,7 +188,7 @@ def test_auth_cookie_is_scoped_to_openneuro(tmp_path: Path, url: str, expected: 
     with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
         with patch("getpass.getpass", lambda _: "s3cr3t"):
             openneuro._config.init_config()
-        jar = _download._auth_cookies()
+        jar = _http.auth_cookies()
 
     header = get_cookie_header(jar, niquests.Request("GET", url).prepare())
     assert header == ("accessToken=s3cr3t" if expected else None)
@@ -198,7 +197,7 @@ def test_auth_cookie_is_scoped_to_openneuro(tmp_path: Path, url: str, expected: 
 def test_auth_cookie_empty_without_login(tmp_path: Path):
     """Anonymous use must stay anonymous rather than raise."""
     with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
-        assert list(_download._auth_cookies()) == []
+        assert list(_http.auth_cookies()) == []
 
 
 def _mock_response(
@@ -276,7 +275,7 @@ def _run_download_files(tmp_path: Path, client, files, **kwargs):
                 max_retries=kwargs.pop("max_retries", 1),
                 retry_backoff=0.0,
                 max_concurrent_downloads=3,
-                query_str="query {}",
+                debug_hint="test hint",
                 stats=stats,
                 dataset_id=kwargs.pop("dataset_id", "ds000000"),
                 **kwargs,
@@ -288,7 +287,6 @@ def _run_download_files(tmp_path: Path, client, files, **kwargs):
 _MD5 = hashlib.md5(b"hello").hexdigest()
 _SHA256 = hashlib.sha256(b"hello").hexdigest()
 _BLOB = hashlib.sha1(b"blob 5\0hello").hexdigest()
-_EMPTY_BLOB = hashlib.sha1(b"blob 0\0").hexdigest()
 
 
 def _snapshot_file(key, *, annexed, size=5, tag=None):
@@ -305,53 +303,18 @@ def _snapshot_file(key, *, annexed, size=5, tag=None):
             )
         ],
     }
-    data = {"snapshot": raw} if tag else {"dataset": {"latestSnapshot": raw}}
-    with (
-        patch.object(_download, "_check_snapshot_exists"),
-        patch.object(_download, "_retry_request", return_value={"data": data}) as query,
-    ):
-        snapshot = _download._get_openneuro_metadata(
-            dataset_id="ds000246", tag=tag, max_retries=0
-        )
+    if tag:
+        replies = [
+            {"data": {"dataset": {"snapshots": [{"id": raw["id"]}]}}},
+            {"data": {"snapshot": raw}},
+        ]
+    else:
+        replies = [{"data": {"dataset": {"latestSnapshot": raw}}}]
+    with patch.object(_metadata, "_retry_request", side_effect=replies) as query:
+        snapshot = _metadata.get_snapshot(dataset_id="ds000246", tag=tag, max_retries=0)
     fields = query.call_args.args[0].split()
     assert "annexed" in fields and "directory" in fields
     return snapshot.files[0]
-
-
-@pytest.mark.parametrize(
-    ("key", "flags", "size", "expected"),
-    [
-        (f"MD5-s5--{_MD5}", {"annexed": True}, 5, (_MD5, "md5")),
-        (f"SHA256E-s5--{_SHA256}", {"annexed": True}, None, (_SHA256, "sha256")),
-        (f"MD5E-s6--{_MD5}", {"annexed": True}, 5, None),
-        (f"MD5-s5--{_MD5}.txt", {"annexed": True}, 5, None),
-        (f"MD5E-s5--{_MD5}.", {"annexed": True}, 5, None),
-        (f"MD5E-s5--{_MD5}.txt/x", {"annexed": True}, 5, None),
-        (f"MD5E-s5--{_MD5}a", {"annexed": True}, 5, None),
-        (f"MD5E-s5--{_MD5[1:]}z", {"annexed": True}, 5, None),
-        (f"SHA256E-s5--{_MD5}", {"annexed": True}, 5, None),
-        (f"SHA1E-s5--{_BLOB}", {"annexed": True}, 5, None),
-        (f"MD5E-s5--{_MD5}", {"annexed": False}, 5, None),
-        (f"MD5E-s5--{_MD5}", {}, 5, None),
-        (_BLOB, {"annexed": True}, 5, None),
-        (_BLOB, {}, 5, None),
-        (_BLOB, {"annexed": False, "directory": None}, 5, None),
-        (_BLOB, {"annexed": False, "directory": True}, 5, None),
-        (_BLOB, {"annexed": False}, None, None),
-        (_BLOB, {"annexed": False}, 0, None),  # Ordinary symlink
-        (_EMPTY_BLOB, {"annexed": False}, 0, (_EMPTY_BLOB, "git")),
-        (_EMPTY_BLOB, {"annexed": False}, 5, None),
-        ("0" * 40, {"annexed": False}, 5, None),
-        ("z" * 40, {"annexed": False}, 5, None),
-        ("ds000246:" + _BLOB, {"annexed": False}, 5, None),
-    ],
-)
-def test_snapshot_checksum_shapes(key, flags, size, expected):
-    """Only unambiguous file IDs yield native checksums."""
-    flags = {"directory": False, **flags}
-    file = DatasetFile(filename="file", id=key, size=size, **flags)
-    assert file.checksum is None  # The shared model never interprets IDs.
-    assert _download._openneuro_checksum(file) == expected
 
 
 @pytest.mark.parametrize(
@@ -999,7 +962,7 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
     assert not (tmp_path / name).exists()
 
 
-def test_partial_download_failure(tmp_path: Path) -> None:
+def test_partial_download_failure(tmp_path: Path, capsys) -> None:
     """A single file failure must not abort other downloads."""
     metadata = Snapshot.model_validate(load_json("mock_metadata_ds000117.json"))
     fail_filename = "participants.tsv"
@@ -1008,18 +971,24 @@ def test_partial_download_failure(tmp_path: Path) -> None:
     async def patched_download_file(*, info: _download._FileInfo, context):
         attempted.append(info.remote_path)
         if info.remote_path == fail_filename:
-            raise _download._DownloadError(reason="Size mismatch.", hint="")
+            raise _download._DownloadError(
+                reason="Size mismatch.", hint=context.debug_hint
+            )
 
     with (
-        patch.object(_download, "_get_download_metadata", return_value=metadata),
+        patch.object(_metadata, "get_snapshot", return_value=metadata),
         patch.object(_download, "_get_local_tag", return_value=None),
         patch.object(_download, "_download_file", side_effect=patched_download_file),
     ):
         with pytest.raises(RuntimeError, match="Failed to download 1 file"):
-            download(dataset="ds000117", tag="1.1.0", target_dir=tmp_path)
+            download(dataset="ds000117", source="openneuro", target_dir=tmp_path)
 
     assert fail_filename in attempted
     assert len(attempted) > 1
+    err = " ".join(capsys.readouterr().err.split())
+    assert _metadata.gql_url in err
+    assert 'snapshot(datasetId: "ds000117"' in err
+    assert 'tag: "1.1.0"' in err
 
 
 # -- Glob matching tests --
@@ -1173,155 +1142,6 @@ def test_glob_filter(
     assert result == expected
 
 
-# -- _safe_query tests --
-
-
-@pytest.fixture
-def _no_token():
-    """Stub out get_token so _safe_query skips authentication."""
-    with patch("openneuro._download.get_token", side_effect=ValueError):
-        yield
-
-
-@pytest.fixture
-def _mock_gql_response(request):
-    """Patch niquests.Session to return a mock response from _safe_query.
-
-    Use `@pytest.mark.parametrize("_mock_gql_response", [...], indirect=True)`
-    to set `status_code` and, optionally, `json_data` or `json_error`.
-    """
-    params = request.param
-    mock_response = MagicMock()
-    mock_response.status_code = params["status_code"]
-    mock_response.headers = params.get("headers", {})
-    if "json_error" in params:
-        mock_response.json.side_effect = params["json_error"]
-    else:
-        mock_response.json.return_value = params.get("json_data")
-
-    mock_client = MagicMock()
-    mock_client.post.return_value = mock_response
-    mock_client.__enter__ = MagicMock(return_value=mock_client)
-    mock_client.__exit__ = MagicMock(return_value=False)
-
-    with patch("openneuro._download.niquests.Session", return_value=mock_client):
-        yield mock_client
-
-
-@pytest.mark.parametrize(
-    "_mock_gql_response",
-    [{"status_code": 200, "json_data": {"data": {"dataset": {}}}}],
-    indirect=True,
-)
-@pytest.mark.usefixtures("_no_token")
-def test_safe_query_posts_json_payload(_mock_gql_response):
-    """Test that _safe_query sends a correct JSON POST to the GraphQL endpoint."""
-    result, retry_reason = _download._safe_query("query { test }")
-
-    assert result == {"data": {"dataset": {}}}
-    assert retry_reason is None
-    _mock_gql_response.post.assert_called_once_with(
-        _download.gql_url,
-        json={"query": "query { test }"},
-        timeout=None,
-        headers=_download.user_agent_header,
-        cookies={},
-        stream=True,
-    )
-
-
-@pytest.mark.parametrize(
-    ("_mock_gql_response", "expected"),
-    [
-        pytest.param(
-            {"status_code": 502},
-            _http.RetryReason(reason="HTTP 502"),
-            id="502",
-        ),
-        pytest.param(
-            {"status_code": 429, "headers": {"Retry-After": "7"}},
-            _http.RetryReason(
-                reason="Rate limited (HTTP 429)", retry_after=7.0, throttled=True
-            ),
-            id="429",
-        ),
-    ],
-    indirect=["_mock_gql_response"],
-)
-@pytest.mark.usefixtures("_no_token", "_mock_gql_response")
-def test_safe_query_retries_on_retryable_status(expected: _http.RetryReason):
-    """_safe_query reports why a retryable HTTP status is worth retrying."""
-    result, retry_reason = _download._safe_query("query { test }")
-
-    assert result is None
-    assert retry_reason == expected
-
-
-@pytest.mark.parametrize("source", ["openneuro", "nemar"])
-def test_truncated_metadata_responses(source, _no_token):
-    """Keep a truncated 429's headers and retry a truncated 200's body."""
-    from openneuro import _nemar
-
-    replies = iter([(429, True), (200, True), (200, False)])
-
-    class Handler(BaseHTTPRequestHandler):
-        """Serve the same sequence for GraphQL POSTs and NEMAR GETs."""
-
-        def do_GET(self):
-            """Truncate the first two responses."""
-            status, truncate = next(replies)
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            body = b'{"data": {}}'
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            if status == 429:
-                self.send_header("Retry-After", "4")
-            self.end_headers()
-            self.wfile.write(body[:2] if truncate else body)
-
-        do_POST = do_GET
-
-    with HTTPServer(("127.0.0.1", 0), Handler) as server:
-        thread = threading.Thread(target=server.serve_forever, args=(0.01,))
-        thread.start()
-        url = f"http://127.0.0.1:{server.server_port}/"
-        kwargs = dict(what="testing", timeout=2, max_retries=2, retry_backoff=0.5)
-        try:
-            with patch.object(_http.time, "sleep") as sleep:
-                if source == "nemar":
-                    result = _nemar._get_json(url, **kwargs)
-                else:
-                    with patch.object(_download, "gql_url", url):
-                        result = _download._retry_request("query {}", **kwargs)
-        finally:
-            server.shutdown()
-            thread.join()
-    assert result == {"data": {}}
-    assert [call.args[0] for call in sleep.call_args_list] == [4.0, 1.0]
-
-
-def test_retry_request_honours_retry_after():
-    """GraphQL retries wait as long as `Retry-After` asks, if that is longer."""
-    rate_limited = _http.RetryReason(
-        reason="Rate limited (HTTP 429)", retry_after=5.0, throttled=True
-    )
-    with (
-        patch.object(
-            _download,
-            "_safe_query",
-            side_effect=[(None, rate_limited), ({"data": {}}, None)],
-        ),
-        patch.object(_http.time, "sleep") as sleep,
-    ):
-        result = _download._retry_request(
-            "query {}", what="testing", timeout=1.0, max_retries=1, retry_backoff=0.5
-        )
-
-    assert result == {"data": {}}
-    sleep.assert_called_once_with(5.0)
-
-
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -1341,21 +1161,9 @@ def test_parse_retry_after(value: str | None, expected: float | None):
     assert _http.parse_retry_after(value, now=10.0) == expected
 
 
-@pytest.mark.parametrize(
-    "_mock_gql_response",
-    [{"status_code": 401, "json_error": json.JSONDecodeError("", "", 0)}],
-    indirect=True,
-)
-@pytest.mark.usefixtures("_no_token", "_mock_gql_response")
-def test_safe_query_raises_on_non_retryable_non_json():
-    """_safe_query raises RuntimeError for non-retryable non-JSON responses."""
-    with pytest.raises(RuntimeError, match="HTTP 401"):
-        _download._safe_query("query { test }")
-
-
 def test_negative_max_retries(tmp_path: Path):
     """Reject negative retry counts before making any metadata requests."""
-    with patch.object(_download, "_get_download_metadata") as metadata:
+    with patch.object(_metadata, "get_snapshot") as metadata:
         with pytest.raises(ValueError, match="max_retries must be at least 0"):
             download(dataset="ds000117", target_dir=tmp_path, max_retries=-1)
     metadata.assert_not_called()
@@ -2199,7 +2007,7 @@ def test_sequential_redirects_reuse_connections(tmp_path: Path):
                 max_retries=0,
                 retry_backoff=0.0,
                 max_concurrent_downloads=1,
-                query_str="test",
+                debug_hint="test",
                 stats=_download._DownloadStats(),
                 dataset_id="ds000000",
             )
@@ -2242,7 +2050,7 @@ def test_resume_ignored_range_http(tmp_path: Path):
                 max_retries=0,
                 retry_backoff=0.0,
                 max_concurrent_downloads=1,
-                query_str="test",
+                debug_hint="test",
                 stats=stats,
                 dataset_id="ds000000",
             )
@@ -2290,7 +2098,7 @@ def test_connections_bounded_by_pool_not_file_count(tmp_path: Path):
                 max_retries=0,
                 retry_backoff=0.0,
                 max_concurrent_downloads=max_concurrent_downloads,
-                query_str="test",
+                debug_hint="test",
                 stats=_download._DownloadStats(),
                 dataset_id="ds000000",
             )
@@ -2498,7 +2306,7 @@ def test_download_uses_source_env_var(tmp_path: Path, monkeypatch: pytest.Monkey
     snapshot = Snapshot(id="ds004840:1.0.1", files=[])
 
     with patch.object(
-        _download, "_get_download_metadata", return_value=snapshot
+        _metadata, "get_snapshot", return_value=snapshot
     ) as mock_metadata:
         download(dataset="ds004840", target_dir=tmp_path)
 
@@ -2542,7 +2350,7 @@ def test_nemar_checksums_are_requested_only_when_useful(
     snapshot = Snapshot(id="ds000246:1.0.1", files=files)
 
     with (
-        patch.object(_download, "_get_download_metadata", return_value=snapshot),
+        patch.object(_metadata, "get_snapshot", return_value=snapshot),
         patch.object(_download, "_get_local_tag", return_value=None),
         patch.object(_download, "_download_files", return_value=[]),
         patch.object(
@@ -2586,7 +2394,7 @@ def test_snapshot_checksum_priority(
     if readme_checksum:
         manifest["README"] = readme_checksum
     with (
-        patch.object(_download, "_get_download_metadata", return_value=snapshot),
+        patch.object(_metadata, "get_snapshot", return_value=snapshot),
         patch.object(_download, "_download_files", return_value=[]) as transfer,
         patch.object(
             _download._nemar, "get_checksums", return_value=manifest
@@ -2622,7 +2430,7 @@ def test_missing_checksum_after_auto_lookup(tmp_path, capsys, filled):
     client = _make_dataset_client(bodies={"file": b"hello"})
     with (
         patch.object(_download, "_MULTIPART_THRESHOLD", 5),
-        patch.object(_download, "_get_download_metadata", return_value=snapshot),
+        patch.object(_metadata, "get_snapshot", return_value=snapshot),
         patch.object(
             _download._nemar, "get_checksums", return_value=manifest
         ) as lookup,
@@ -2691,7 +2499,7 @@ def test_auto_ignores_the_size_of_excluded_files(tmp_path: Path):
         ],
     )
     with (
-        patch.object(_download, "_get_download_metadata", return_value=snapshot),
+        patch.object(_metadata, "get_snapshot", return_value=snapshot),
         patch.object(_download, "_get_local_tag", return_value=None),
         patch.object(_download, "_download_files", return_value=[]) as transfer,
         patch.object(
