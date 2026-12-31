@@ -15,6 +15,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  minimum-dependencies:
+    name: Minimum dependencies (3.11, ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: '3.11'
+      - name: Install minimum runtime dependencies
+        run: |
+          uv venv
+          # Read runtime requirements as direct inputs without using uv.lock.
+          uv pip install --resolution lowest-direct -r pyproject.toml -e .
+          uv pip install --group dev
+          uv pip tree --package openneuro-py --depth 1
+      - name: Run offline tests
+        run: uv run --no-sync pytest -m "not network"
+
   test:
     name: test (${{ matrix.python-version || 'default' }}, ${{ matrix.os }})
     strategy:
