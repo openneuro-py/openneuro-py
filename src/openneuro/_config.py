@@ -12,7 +12,6 @@ from openneuro._console import cprint
 CONFIG_DIR = Path(
     platformdirs.user_config_dir(appname="openneuro-py", appauthor=False, roaming=True)
 )
-CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 CONFIG_PATH = CONFIG_DIR / "config.json"
 BASE_URL = "https://openneuro.org/"
 
@@ -82,9 +81,13 @@ def init_config() -> None:
         "apikey": api_key,
     }
 
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IRUSR | stat.S_IWUSR
+    fd = os.open(CONFIG_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # os.open only applies the mode when creating a new file.
+        CONFIG_PATH.chmod(mode)
         json.dump(config, f, indent=2)
-    os.chmod(CONFIG_PATH, stat.S_IRUSR | stat.S_IWUSR)
 
 
 def load_config() -> dict[str, str]:

@@ -1,5 +1,10 @@
 """Test the openneuro-py configuration file."""
 
+import json
+import os
+import stat
+import subprocess
+import sys
 from pathlib import Path
 from unittest import mock
 
@@ -12,23 +17,64 @@ from openneuro._config import (
     Config,
     get_source,
     get_token,
-    init_config,
     load_config,
 )
 
 
+def test_import_without_config(tmp_path: Path):
+    """Importing openneuro must not create the configuration directory."""
+    config_dir = tmp_path / "openneuro-py"
+    code = """
+import sys
+from unittest.mock import patch
+
+with patch("platformdirs.user_config_dir", return_value=sys.argv[1]):
+    import openneuro
+    assert str(openneuro._config.CONFIG_PATH.parent) == sys.argv[1]
+"""
+    subprocess.run([sys.executable, "-c", code, str(config_dir)], check=True)
+    assert not config_dir.exists()
+
+
 def test_config(tmp_path: Path):
-    """Test creating and reading the config file."""
-    with mock.patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
-        assert not openneuro._config.CONFIG_PATH.exists()
+    """Only login creates the missing configuration directories and file."""
+    path = tmp_path / "nested" / "openneuro-py" / "config.json"
+    with mock.patch.object(openneuro._config, "CONFIG_PATH", path):
+        with pytest.raises(ValueError, match="openneuro login"):
+            get_token()
+        assert not path.parent.exists()
 
         with mock.patch("getpass.getpass", lambda _: "test"):
-            init_config()
-        assert openneuro._config.CONFIG_PATH.exists()
+            openneuro.login()
 
         expected_config = Config(endpoint="https://openneuro.org/", apikey="test")
         assert load_config() == expected_config
         assert get_token() == "test"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file modes")
+@pytest.mark.parametrize("existing", [False, True])
+def test_login_permissions(tmp_path: Path, existing: bool):
+    """Restrict access before writing the token, including on overwrite."""
+    path = tmp_path / "config.json"
+    if existing:
+        path.write_text('{"apikey": "old"}', encoding="utf-8")
+        path.chmod(0o644)
+
+    dump = json.dump
+
+    def check_and_dump(config, file, **kwargs):
+        assert stat.S_IMODE(os.fstat(file.fileno()).st_mode) == 0o600
+        dump(config, file, **kwargs)
+
+    with (
+        mock.patch.object(openneuro._config, "CONFIG_PATH", path),
+        mock.patch("getpass.getpass", return_value="new"),
+        mock.patch("json.dump", check_and_dump),
+    ):
+        openneuro.login()
+        assert get_token() == "new"
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.parametrize(
