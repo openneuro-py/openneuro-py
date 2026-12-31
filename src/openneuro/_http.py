@@ -140,7 +140,8 @@ def retry_reason_for_exception(exc: BaseException) -> RetryReason:
     elif isinstance(exc, niquests.ConnectionError):
         reason = "Could not connect (DNS or network error)"
     else:
-        reason = str(exc) or type(exc).__name__
+        # Transport exception messages can include a signed request URL.
+        reason = type(exc).__name__
     return RetryReason(reason=reason)
 
 
