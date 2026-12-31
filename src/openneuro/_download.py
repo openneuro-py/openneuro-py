@@ -18,7 +18,6 @@ download
 import asyncio
 import contextlib
 import dataclasses
-import hashlib
 import json
 import logging
 import re
@@ -51,7 +50,7 @@ from rich.progress import (
     TransferSpeedColumn,
 )
 
-from openneuro import __version__, _metadata, _nemar, _planning
+from openneuro import __version__, _metadata, _nemar, _planning, _verification
 from openneuro._config import Source, get_source, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
@@ -243,59 +242,6 @@ class _FileInfo:
     checksum_algorithm: ChecksumAlgorithm | None = None
 
 
-def _make_hasher(algorithm: ChecksumAlgorithm, *, size: int | None) -> "hashlib._Hash":
-    r"""Create a fresh hasher for `algorithm`.
-
-    A *factory* rather than a shared object because a download may hash the
-    same file more than once (verifying an existing file, then re-hashing while
-    resuming), and because the `"git"` algorithm needs its length prefix
-    re-applied each time.
-
-    `"git"` is a git *blob* hash: SHA-1 over ``b"blob <size>\0"`` followed by
-    the contents, so the total size must be known before the first byte is fed
-    in.
-    """
-    if algorithm == "md5":
-        return hashlib.md5()
-    if algorithm == "sha256":
-        return hashlib.sha256()
-    if algorithm == "git":
-        if size is None:
-            raise ValueError("A git blob hash requires the file size up front.")
-        hasher = hashlib.sha1()
-        hasher.update(b"blob %d\0" % size)
-        return hasher
-    raise ValueError(f"Unknown checksum algorithm: {algorithm!r}")
-
-
-def _hash_local_file(
-    path: Path, algorithm: ChecksumAlgorithm, *, size: int | None
-) -> "hashlib._Hash":
-    """Hash local bytes using the whole file's size for the Git blob header."""
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, lambda: _make_hasher(algorithm, size=size))
-
-
-async def _hash_local_file_async(
-    path: Path, algorithm: ChecksumAlgorithm, *, size: int | None
-) -> "hashlib._Hash":
-    """Keep the file and verification slot in use until the reader closes."""
-    worker = asyncio.create_task(
-        asyncio.to_thread(_hash_local_file, path, algorithm, size=size)
-    )
-    try:
-        return await asyncio.shield(worker)
-    except asyncio.CancelledError:
-        # Cancelling the await cannot stop the thread. Even repeated cancellation
-        # must not let cleanup or replacement race the reader.
-        while not worker.done():
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait({worker})
-        if not worker.cancelled():
-            worker.exception()  # Observe any read error; cancellation takes priority.
-        raise
-
-
 @dataclasses.dataclass
 class _DownloadStats:
     """Running tallies of what was actually fetched over the network.
@@ -350,15 +296,12 @@ _MULTIPART_THRESHOLD = 1024**3
 
 async def _download_file(*, info: _FileInfo, context: _DownloadContext) -> None:
     """Download an individual file, retrying on transient errors."""
-    # Use the same metadata on every attempt. Git blob hashes need a size prefix.
-    expected_checksum: Checksum | None = None
-    if (
-        context.verify_hash
-        and info.checksum is not None
-        and info.checksum_algorithm is not None
-        and (info.checksum_algorithm != "git" or info.size is not None)
-    ):
-        expected_checksum = info.checksum, info.checksum_algorithm
+    # Use the same checksum on every attempt.
+    expected_checksum = None
+    if context.verify_hash:
+        expected_checksum = _verification.usable_checksum(
+            info.checksum, info.checksum_algorithm, size=info.size
+        )
     retry_backoff = context.retry_backoff
     resume = _ResumeState()
     try:
@@ -496,7 +439,7 @@ async def _attempt_download(
         if expected_checksum is not None:
             remote_file_hash, checksum_algorithm = expected_checksum
             async with context.verification_semaphore:
-                hash_ = await _hash_local_file_async(
+                hash_ = await _verification.hash_local_file_async(
                     outfile, checksum_algorithm, size=info.size
                 )
             mismatch = hash_.hexdigest() != remote_file_hash
@@ -673,11 +616,11 @@ async def _retrieve_and_write_to_disk(
     if expected_checksum is not None:
         remote_file_hash, hash_algorithm = expected_checksum
         if mode == "ab":
-            hash = await _hash_local_file_async(
+            hash = await _verification.hash_local_file_async(
                 outfile, hash_algorithm, size=remote_file_size
             )
         else:
-            hash = _make_hasher(hash_algorithm, size=remote_file_size)
+            hash = _verification.make_hasher(hash_algorithm, size=remote_file_size)
 
     stream_error = None
     async with aiofiles.open(outfile, mode=mode) as f:
