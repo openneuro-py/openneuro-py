@@ -316,6 +316,24 @@ class _DownloadStats:
     n_bytes: int = 0
 
 
+@dataclasses.dataclass(frozen=True)
+class _DownloadContext:
+    """Resources and settings shared by all files in one download."""
+
+    client: niquests.AsyncSession
+    semaphore: asyncio.Semaphore
+    verification_semaphore: asyncio.Semaphore
+    cooldown: _HostCooldown
+    progress: Progress
+    overall_task: TaskID
+    verify_hash: bool
+    verify_size: bool
+    max_retries: int
+    retry_backoff: float
+    stats: _DownloadStats
+    debug_hint: str
+
+
 _MAX_CONCURRENT_FILE_VERIFICATIONS = 4
 
 # GraphQL endpoint and queries.
@@ -674,103 +692,74 @@ def _resolve_hint(*, query_str: str, debug_hint: str | None) -> str:
     return _debug_hint_template.substitute(query_str=query_str)
 
 
-async def _download_file(
-    *,
-    client: niquests.AsyncSession,
-    url: str,
-    remote_file_size: int | None,
-    outfile: Path,
-    remote_path: str,
-    verify_hash: bool,
-    verify_size: bool,
-    max_retries: int,
-    retry_backoff: float,
-    semaphore: asyncio.Semaphore,
-    verification_semaphore: asyncio.Semaphore,
-    cooldown: _HostCooldown,
-    query_str: str,
-    progress: Progress,
-    overall_task: TaskID,
-    stats: _DownloadStats,
-    checksum: str | None = None,
-    checksum_algorithm: ChecksumAlgorithm | None = None,
-    debug_hint: str | None = None,
-) -> None:
+async def _download_file(*, info: _FileInfo, context: _DownloadContext) -> None:
     """Download an individual file, retrying on transient errors."""
     # Use the same metadata on every attempt. Git blob hashes need a size prefix.
     expected_checksum: Checksum | None = None
     if (
-        verify_hash
-        and checksum is not None
-        and checksum_algorithm is not None
-        and (checksum_algorithm != "git" or remote_file_size is not None)
+        context.verify_hash
+        and info.checksum is not None
+        and info.checksum_algorithm is not None
+        and (info.checksum_algorithm != "git" or info.size is not None)
     ):
-        expected_checksum = checksum, checksum_algorithm
+        expected_checksum = info.checksum, info.checksum_algorithm
+    retry_backoff = context.retry_backoff
     resume = _ResumeState()
     try:
-        for attempt in range(max_retries + 1):
+        for attempt in range(context.max_retries + 1):
             try:
                 num_bytes = await _attempt_download(
-                    client=client,
-                    url=url,
-                    remote_file_size=remote_file_size,
-                    outfile=resume.download_path(outfile),
-                    remote_path=remote_path,
+                    info=info,
+                    context=context,
                     expected_checksum=expected_checksum,
-                    verify_size=verify_size,
-                    semaphore=semaphore,
-                    verification_semaphore=verification_semaphore,
-                    cooldown=cooldown,
                     retry_backoff=retry_backoff,
-                    query_str=query_str,
-                    progress=progress,
-                    overall_task=overall_task,
                     is_retry=attempt > 0,
                     resume=resume,
-                    debug_hint=debug_hint,
                 )
                 if resume.replacement_dir is not None:
-                    resume.download_path(outfile).replace(outfile)
+                    resume.download_path(info.outfile).replace(info.outfile)
                     resume.retained_bytes = 0
                 if num_bytes is not None:
-                    stats.n_files += 1
-                    stats.n_bytes += num_bytes
-                if verify_hash and expected_checksum is None:
+                    context.stats.n_files += 1
+                    context.stats.n_bytes += num_bytes
+                if context.verify_hash and expected_checksum is None:
                     if num_bytes is None:
                         detail = "Skipped existing file based on size alone."
-                    elif verify_size and remote_file_size is not None:
+                    elif context.verify_size and info.size is not None:
                         detail = "Only the file size was verified."
                     else:
                         detail = "Neither the file size nor the contents were verified."
                     cprint(
-                        f"No usable checksum for {remote_path}. {detail}",
+                        f"No usable checksum for {info.remote_path}. {detail}",
                         level=logging.WARNING,
                     )
                 return
             except _RetryableError as err:
                 retry_reason = err.retry_reason
                 delay = retry_reason.delay(retry_backoff)
-                if attempt < max_retries:
+                if attempt < context.max_retries:
                     _write_retry(
-                        what=f"downloading {remote_path}",
+                        what=f"downloading {info.remote_path}",
                         reason=retry_reason.reason,
-                        retry=max_retries - attempt,
+                        retry=context.max_retries - attempt,
                         backoff=delay,
                     )
                     await asyncio.sleep(delay)
                     retry_backoff *= 2
                 else:
                     raise _DownloadError(
-                        reason=retry_reason.reason + failed_after(max_retries),
-                        hint=_resolve_hint(query_str=query_str, debug_hint=debug_hint),
-                        url=url,
+                        reason=retry_reason.reason + failed_after(context.max_retries),
+                        hint=context.debug_hint,
+                        url=info.url,
                     ) from (err.__cause__ or err)
     except _DownloadError as exc:
         # Report as soon as it is terminal: the end-of-run summary can be
         # hours away on a large dataset.
         cprint(
             _unicode(
-                f"Failed to download {remote_path}: {exc.reason}", emoji="❌", end=""
+                f"Failed to download {info.remote_path}: {exc.reason}",
+                emoji="❌",
+                end="",
             ),
             level=logging.WARNING,
         )
@@ -779,51 +768,35 @@ async def _download_file(
         if resume.replacement_dir is not None:
             # A failed replacement leaves no resumable bytes on disk.
             if resume.retained_bytes:
-                progress.update(overall_task, advance=-resume.retained_bytes)
+                context.progress.update(
+                    context.overall_task, advance=-resume.retained_bytes
+                )
             resume.replacement_dir.cleanup()
 
 
 async def _attempt_download(
     *,
-    client: niquests.AsyncSession,
-    url: str,
-    remote_file_size: int | None,
-    outfile: Path,
-    remote_path: str,
+    info: _FileInfo,
+    context: _DownloadContext,
     expected_checksum: Checksum | None,
-    verify_size: bool,
-    semaphore: asyncio.Semaphore,
-    verification_semaphore: asyncio.Semaphore,
-    cooldown: _HostCooldown,
     retry_backoff: float,
-    query_str: str,
-    progress: Progress,
-    overall_task: TaskID,
     is_retry: bool,
     resume: _ResumeState,
-    debug_hint: str | None = None,
 ) -> int | None:
     """Return bytes downloaded across attempts, or None for a local skip."""
-    hint = _resolve_hint(query_str=query_str, debug_hint=debug_hint)
+    outfile = resume.download_path(info.outfile)
     exists = outfile.exists()
     local_file_size = outfile.stat().st_size if exists else 0
-    complete = exists and local_file_size == remote_file_size
-    partial = remote_file_size is not None and 0 < local_file_size < remote_file_size
+    complete = exists and local_file_size == info.size
+    partial = info.size is not None and 0 < local_file_size < info.size
     if partial and not is_retry:
-        progress.update(overall_task, advance=local_file_size)
-    # For debugging purposes, if there is a problem with a specific file, lines like
-    # this can help (used for https://github.com/OpenNeuroOrg/openneuro/issues/3665):
-    #
-    # cprint(f"Downloading: {outfile.name} from {url}")
-    # cprint(f"Query:       {query_str}")
-    # if outfile.name == "lh.sphere":
-    #     raise RuntimeError(query_str)
+        context.progress.update(context.overall_task, advance=local_file_size)
 
     # The OpenNeuro servers are sometimes very slow to respond, so use a
     # gigantic timeout for those. niquests applies the timeout to connecting
     # and reading only; tasks may legitimately wait a long time for a
     # connection from the shared session's pool.
-    if url.startswith((_openneuro_url_prefix, _nemar.NEMAR_DATA_URL)):
+    if info.url.startswith((_openneuro_url_prefix, _nemar.NEMAR_DATA_URL)):
         timeout = 60
     else:
         timeout = 5
@@ -836,16 +809,16 @@ async def _attempt_download(
         # even if this file is out of retries. Use our own backoff only when
         # the server didn't specify a wait.
         if reason.throttled:
-            cooldown.extend(
-                response.url or url,
+            context.cooldown.extend(
+                response.url or info.url,
                 retry_backoff if reason.retry_after is None else reason.retry_after,
             )
         return _RetryableError(retry_reason=reason)
 
     async def get(headers: dict[str, str]) -> niquests.AsyncResponse:
         # Since niquests 3.18.8, pre_request also runs on automatic redirects.
-        response = await client.get(
-            url,
+        response = await context.client.get(
+            info.url,
             headers=headers,
             timeout=timeout,
             stream=True,
@@ -866,9 +839,9 @@ async def _attempt_download(
         mismatch = False
         if expected_checksum is not None:
             remote_file_hash, checksum_algorithm = expected_checksum
-            async with verification_semaphore:
+            async with context.verification_semaphore:
                 hash_ = await _hash_local_file_async(
-                    outfile, checksum_algorithm, size=remote_file_size
+                    outfile, checksum_algorithm, size=info.size
                 )
             mismatch = hash_.hexdigest() != remote_file_hash
 
@@ -878,16 +851,16 @@ async def _attempt_download(
             if resume.retained_bytes:
                 # A previous GET wrote the entire file before a network error.
                 return resume.retained_bytes
-            progress.update(overall_task, advance=local_file_size)
+            context.progress.update(context.overall_task, advance=local_file_size)
             return None
     elif partial:
         desc = f"Resuming {outfile.name}"
         if not resume.require_full_get:
             request_headers["Range"] = f"bytes={local_file_size}-"
-    elif exists and remote_file_size is not None and local_file_size > remote_file_size:
+    elif exists and info.size is not None and local_file_size > info.size:
         # Local file is larger than remote – overwrite.
         desc = f"Re-downloading {outfile.name}: file size mismatch."
-    elif exists and remote_file_size is None:
+    elif exists and info.size is None:
         # Remote size unknown – re-download to be safe.
         desc = f"Re-downloading {outfile.name}: remote file size unknown."
     else:
@@ -896,20 +869,18 @@ async def _attempt_download(
 
     if exists and not partial and resume.retained_bytes:
         # Only discard bytes written and counted by this run.
-        progress.update(overall_task, advance=-local_file_size)
+        context.progress.update(context.overall_task, advance=-local_file_size)
         outfile.unlink()
         resume.retained_bytes = 0
         local_file_size = 0
 
     # Download under the network limit, separate from local verification.
     try:
-        async with cooldown.slot(url, semaphore) as before_request:
+        async with context.cooldown.slot(info.url, context.semaphore) as before_request:
             response = await get(request_headers)
             if "Range" in request_headers:
-                assert remote_file_size is not None
-                if _range_rejected(
-                    response, offset=local_file_size, size=remote_file_size
-                ):
+                assert info.size is not None
+                if _range_rejected(response, offset=local_file_size, size=info.size):
                     # The server will not serve this range, and asking again
                     # will not change that, so fall back to a full GET right
                     # away rather than spending a retry on it.
@@ -925,8 +896,8 @@ async def _attempt_download(
                 if not response.ok:
                     raise _DownloadError(
                         reason=f"HTTP {response.status_code} when trying to download",
-                        hint=hint,
-                        url=url,
+                        hint=context.debug_hint,
+                        url=info.url,
                     )
 
                 if partial:
@@ -939,7 +910,7 @@ async def _attempt_download(
                         # E.g. a 206 to the fallback GET, which had no Range.
                         resume.require_full_get = True
                         raise _RetryableError(
-                            f"Invalid Content-Range when resuming {remote_path}: "
+                            f"Invalid Content-Range when resuming {info.remote_path}: "
                             f"{response.headers.get('Content-Range')!r} "
                             f"(HTTP {response.status_code})"
                         )
@@ -954,16 +925,16 @@ async def _attempt_download(
                 return await _retrieve_and_write_to_disk(
                     response=response,
                     outfile=outfile,
-                    remote_path=remote_path,
+                    remote_path=info.remote_path,
                     mode=mode,
                     resume=resume,
                     desc=desc,
                     local_file_size=local_file_size,
-                    remote_file_size=remote_file_size,
+                    remote_file_size=info.size,
                     expected_checksum=expected_checksum,
-                    verify_size=verify_size,
-                    progress=progress,
-                    overall_task=overall_task,
+                    verify_size=context.verify_size,
+                    progress=context.progress,
+                    overall_task=context.overall_task,
                 )
             finally:
                 await response.close()
@@ -1284,29 +1255,24 @@ async def _download_files(
         client.cookies.update(_auth_cookies())
         with _make_progress() as progress:
             overall_task = progress.add_task("Overall", total=total_bytes)
+            context = _DownloadContext(
+                client=client,
+                semaphore=semaphore,
+                verification_semaphore=verification_semaphore,
+                cooldown=cooldown,
+                progress=progress,
+                overall_task=overall_task,
+                verify_hash=verify_hash,
+                verify_size=verify_size,
+                max_retries=max_retries,
+                retry_backoff=retry_backoff,
+                stats=stats,
+                debug_hint=_resolve_hint(
+                    query_str=normalized_query_str, debug_hint=debug_hint
+                ),
+            )
             download_tasks = [
-                _download_file(
-                    client=client,
-                    url=fi.url,
-                    remote_file_size=fi.size,
-                    outfile=fi.outfile,
-                    remote_path=fi.remote_path,
-                    verify_hash=verify_hash,
-                    verify_size=verify_size,
-                    max_retries=max_retries,
-                    retry_backoff=retry_backoff,
-                    semaphore=semaphore,
-                    verification_semaphore=verification_semaphore,
-                    cooldown=cooldown,
-                    query_str=normalized_query_str,
-                    progress=progress,
-                    overall_task=overall_task,
-                    stats=stats,
-                    checksum=fi.checksum,
-                    checksum_algorithm=fi.checksum_algorithm,
-                    debug_hint=debug_hint,
-                )
-                for fi in file_infos
+                _download_file(info=fi, context=context) for fi in file_infos
             ]
             remote_paths = [fi.remote_path for fi in file_infos]
             del file_infos
