@@ -1,7 +1,6 @@
 """HTTP constants and retry helpers shared by the metadata and download paths.
 
-These live in their own module so that `_download` and `_nemar` can both use
-them without importing one another.
+Metadata requests and file transfers share the same domain-scoped cookies.
 
 niquests verifies TLS certificates against the operating system's native trust
 store by default (via wassima), which covers users in enterprise environments
@@ -19,12 +18,15 @@ from collections.abc import Callable, Mapping
 from typing import TypeVar
 
 import niquests
+from niquests.cookies import RequestsCookieJar
 
-from openneuro import __version__
-from openneuro._console import _write_retry
+from openneuro import __version__, _config
+from openneuro._console import _write_retry, cprint
 
 _T = TypeVar("_T")
 
+_OPENNEURO_HOST = "openneuro.org"
+OPENNEURO_URL_PREFIX = f"https://{_OPENNEURO_HOST}/crn/"
 user_agent_header: dict[str, str] = {"user-agent": f"openneuro-py/{__version__}"}
 
 # HTTP server responses that indicate hopefully intermittent errors that
@@ -47,6 +49,26 @@ allowed_retry_exceptions = (
     # complete message body".
     niquests.exceptions.ChunkedEncodingError,
 )
+
+
+def auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
+    """Return the API-token cookie jar, or an empty jar when not logged in.
+
+    The cookie is scoped to ``openneuro.org`` rather than left domain-less (as a
+    plain ``dict`` of cookies would be), so that cookielib refuses to attach it
+    to any other host. That matters because a file's ``urls`` may point at
+    pre-signed ``s3.amazonaws.com`` links, and because the OpenNeuro endpoints
+    are free to start redirecting elsewhere: the token must never ride along.
+    """
+    jar = RequestsCookieJar()
+    try:
+        token = _config.get_token()
+    except ValueError:
+        return jar  # No login
+    jar.set("accessToken", token, domain=_OPENNEURO_HOST, path="/")
+    if announce:
+        cprint("🍪 Using API token to log in")
+    return jar
 
 
 @dataclasses.dataclass(frozen=True)
