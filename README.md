@@ -22,25 +22,26 @@ steps necessary.
 
 ## Using the command line
 
-`uvx` comes with [uv](https://docs.astral.sh/uv/). You don't need to install
-`openneuro-py` separately. If you've [installed it for Python](#using-python),
-omit `uvx` when running the commands in that environment.
+The examples use `uvx`, which comes with [uv](https://docs.astral.sh/uv/).
+You don't need to install `openneuro-py` separately. If you've already
+[installed it for Python](#using-python), omit `uvx`.
+
+### Choose where to save your data
+
+By default, `openneuro-py` creates a directory named after the dataset
+(here, `ds000246/`). Use `--target-dir` to save the files elsewhere:
 
 ```shell
-uvx openneuro-py --help
-uvx openneuro-py download --help
+uvx openneuro-py download --dataset=ds000246 --target-dir=my-data
 ```
 
-### Choose a revision and destination
+### Download a specific version
 
-By default, you get the latest published snapshot in a directory named
-after the dataset (here, `ds000246/`). Use `--tag` to pin a specific revision
-and `--target-dir` to choose where to save it. For example, to download the
-photos from the MEG session:
+By default, you get the latest published version. Use `--tag` to download
+a particular revision:
 
 ```shell
-uvx openneuro-py download --dataset=ds000246 --tag=1.0.1 \
-    --target-dir=data/ds000246-1.0.1 --include='sub-0001/meg/*.jpg'
+uvx openneuro-py download --dataset=ds000246 --tag=1.0.1
 ```
 
 Use a separate directory for each revision. If `openneuro-py` detects a
@@ -48,27 +49,36 @@ different revision in the target directory, it stops rather than mixing them.
 
 ### Select files and directories
 
-To get MEG recording descriptions and channel tables for participants but
-not for empty-room recordings:
+Use `--include` to download just the photos from one participant's MEG session:
+
+```shell
+uvx openneuro-py download --dataset=ds000246 --include='sub-0001/meg/*.jpg'
+```
+
+Use `--exclude` to download everything except the empty-room recordings:
+
+```shell
+uvx openneuro-py download --dataset=ds000246 --exclude=sub-emptyroom
+```
+
+You can combine both options and repeat either one. For example, to get
+MEG recording descriptions and channel tables for participants only:
 
 ```shell
 uvx openneuro-py download --dataset=ds000246 \
     --include='*_meg.json' --include='*_channels.tsv' --exclude=sub-emptyroom
 ```
 
-Repeat `--include` to combine selections. Each pattern must match at least one
-file. `--exclude` removes matches from the selection (or from the whole dataset
-if you omit `--include`). You can repeat it too.
+Each `--include` pattern must match at least one file. Quote wildcards so
+your shell doesn't expand them against local files. For example, `'*.json'`
+matches JSON files at any depth, while `'/*.json'` matches only those at the
+dataset root.
 
-Quote wildcards so your shell doesn't expand them against local files.
-A pattern like `'*.json'` matches filenames at any depth. Use `'/*.json'` for
-the dataset root only, or `'sub-0001/**/*.json'` to search within one
-participant's directory.
+`openneuro-py` automatically includes essential BIDS metadata for your
+selection, even if your filters exclude it.
 
-### What comes with a subset?
-
-Even if you exclude them, `openneuro-py` keeps essential BIDS metadata when
-available:
+<details>
+<summary>Which metadata files are included?</summary>
 
 - At the dataset root: `dataset_description.json`, participant and sample
   tables and their JSON dictionaries, README, LICENSE, `CITATION.cff`,
@@ -80,48 +90,34 @@ These tables are unchanged, so they may list files you didn't download.
 Include recording-specific sidecars such as `*_meg.json` explicitly if your
 other patterns don't cover them.
 
-### Resume a download and check files
+</details>
 
-Run the same command again. `openneuro-py` skips files that pass verification
-and resumes partial files where possible. If the server doesn't support
-resuming, it restarts that file.
+### Resume an interrupted download
 
-If an existing file has the expected size but the wrong checksum,
-`openneuro-py` downloads a temporary copy and replaces the original only
-after the copy passes verification. If the download or verification fails,
-the original stays in place. Allow enough disk space for both copies.
+Run the same command again. `openneuro-py` resumes partial downloads where
+possible and skips files that pass verification.
 
-For new, resumed and existing files, `openneuro-py` uses checksums from the
-OpenNeuro snapshot: MD5 or SHA-256 from git-annex keys, or Git blob SHA-1 for
-regular Git files. If no checksum is available, it warns you and checks only
-the size, if known. An existing file of the expected size is then skipped,
-even if its contents differ. Without a checksum or size, the file can't be
-verified.
-
-### When does openneuro-py contact NEMAR?
-
-[NEMAR](https://nemar.org) is a UC San Diego archive that mirrors public
-EEG, MEG and iEEG datasets from OpenNeuro.
-
-By default, if any selected file of **at least 1 GiB** lacks a usable
-OpenNeuro checksum, `openneuro-py` asks NEMAR for missing checksums for that
-revision. OpenNeuro checksums take precedence, and the files still come from
-OpenNeuro. To skip this lookup, use `--no-nemar-checksums` (in Python,
-`verify_hash=True`).
-
-Use `--nemar-checksums` to prefer NEMAR checksums for matching files at the
-same revision, regardless of size. Files without a match still use OpenNeuro
-checksums when available.
-
-To download the files themselves from NEMAR, use `--source=nemar`. Only the
-most recently mirrored snapshot is available. `--tag` still refers to the
-OpenNeuro revision. Some metadata, including the dataset DOI, differs.
+By default, `openneuro-py` checks new and existing files against their
+checksums and re-downloads files that don't match. If no checksum is
+available, it warns you and checks the file size when known.
 
 ### Access a private dataset
 
-In OpenNeuro, go to **My Account → Obtain an API Key**. Run
-`uvx openneuro-py login` and paste the key at the prompt. You can then
-download datasets you have access to with the same commands as above.
+In OpenNeuro, go to **My Account → Obtain an API Key**. Then run:
+
+```shell
+uvx openneuro-py login
+```
+
+Paste the key at the prompt. You can now use the same commands as above
+for private datasets you have access to.
+
+### Get help
+
+```shell
+uvx openneuro-py --help
+uvx openneuro-py download --help
+```
 
 ## Using Python
 
@@ -164,30 +160,26 @@ The `openneuro` logger doesn't propagate messages to the root logger. To
 redirect messages, clear its default handler with
 `logging.getLogger("openneuro").handlers.clear()` and attach your own.
 
-## Development
+## Alternative download source: NEMAR
 
-Clone the repository and set up the development environment with uv:
-
-```shell
-git clone https://github.com/openneuro-py/openneuro-py.git
-cd openneuro-py
-uv sync --locked
-uv run openneuro-py --help
-```
-
-To enable the optional [Lefthook](https://lefthook.dev) pre-commit hooks,
-run `uv run lefthook install`.
-
-Run the full test suite with `uv run pytest`, or select tests by network use:
+[NEMAR](https://nemar.org) is a UC San Diego archive that mirrors public
+EEG, MEG and iEEG datasets from OpenNeuro. To download from NEMAR instead:
 
 ```shell
-# Offline tests, including mocks and local HTTP servers
-uv run pytest -m "not network"
-
-# Tests that contact external services
-uv run pytest -m network
+uvx openneuro-py download --dataset=ds004840 --source=nemar
 ```
 
-The restricted dataset test skips unless `OPENNEURO_TEST_TOKEN` is set.
+Only the most recently mirrored snapshot is available. `--tag` still refers
+to the OpenNeuro revision. Some metadata, including the dataset DOI, differs.
 
-Build the package with `uv build`.
+When downloading from OpenNeuro, `openneuro-py` asks NEMAR for missing
+checksums if any selected file of at least 1 GiB lacks a usable checksum.
+To skip this lookup, use `--no-nemar-checksums` (in Python, `verify_hash=True`).
+To prefer NEMAR's checksums when available, use `--nemar-checksums`.
+Neither option changes where the files come from.
+
+## Contributing
+
+To report a problem, [open an issue](https://github.com/openneuro-py/openneuro-py/issues).
+See the [contributing guide](https://github.com/openneuro-py/openneuro-py/blob/main/CONTRIBUTING.md)
+for setup and testing instructions.
