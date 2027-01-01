@@ -81,6 +81,9 @@ jobs:
         run: uv run --no-sync openneuro-py download --dataset=ds000248 --include=participants.tsv --target-dir=ds000248-cli
       - name: Run network tests
         if: github.event_name != 'pull_request' || matrix.network-on-pr
+        run: uv run --no-sync pytest -m "network and not restricted"
+      - name: Test restricted download with environment authentication
+        if: github.event_name != 'pull_request' || matrix.network-on-pr
         env:
-          OPENNEURO_TEST_TOKEN: ${{ secrets.OPENNEURO_TEST_TOKEN }}
-        run: uv run --no-sync pytest -m network
+          OPENNEURO_API_KEY: ${{ secrets.OPENNEURO_TEST_TOKEN }}
+        run: uv run --no-sync pytest -m restricted

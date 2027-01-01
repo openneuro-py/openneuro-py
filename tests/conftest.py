@@ -1,10 +1,11 @@
 """Shared pytest fixtures for openneuro tests."""
 
-import os
 from collections.abc import Iterator
+from pathlib import Path
 
 import pytest
 
+import openneuro._config
 import openneuro._console
 
 
@@ -16,10 +17,12 @@ def restore_cli_flag() -> Iterator[None]:
     openneuro._console._RUNNING_FROM_CLI = original
 
 
-@pytest.fixture(scope="session")
-def openneuro_token() -> str | None:
-    """Provide OpenNeuro API token from environment."""
-    token = os.getenv("OPENNEURO_TEST_TOKEN")
-    if not token:
-        pytest.skip("OPENNEURO_TEST_TOKEN environment variable not set")
-    return token
+@pytest.fixture(autouse=True)
+def isolate_config(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Ignore saved settings and allow the environment key only in restricted tests."""
+    if request.node.get_closest_marker("restricted") is None:
+        monkeypatch.delenv("OPENNEURO_API_KEY", raising=False)
+    monkeypatch.delenv("OPENNEURO_SOURCE", raising=False)
+    monkeypatch.setattr(openneuro._config, "CONFIG_PATH", tmp_path / "config.json")

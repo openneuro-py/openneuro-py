@@ -40,6 +40,7 @@ from urllib.parse import urlsplit
 
 import aiofiles
 import niquests
+from niquests.cookies import RequestsCookieJar
 from rich import filesize
 from rich.markup import escape
 from rich.progress import (
@@ -785,6 +786,19 @@ def _make_progress(*, enabled: bool) -> Progress:
     )
 
 
+def _invalid_path_reason(filename: str) -> str | None:
+    """Check a dataset-relative path on all platforms without touching disk."""
+    if not filename:
+        return "it is empty"
+    windows, posix = PureWindowsPath(filename), PurePosixPath(filename)
+    # Anchors also catch drive-relative and rooted Windows paths.
+    if windows.anchor or posix.anchor:
+        return "it is absolute"
+    if ".." in (*windows.parts, *posix.parts):
+        return 'it contains a ".." component'
+    return None
+
+
 def _validated_outfile(filename: str, *, target_dir: Path, dataset_id: str) -> Path:
     """Join a remote-supplied dataset path onto `target_dir`, refusing escapes.
 
@@ -803,14 +817,8 @@ def _validated_outfile(filename: str, *, target_dir: Path, dataset_id: str) -> P
             "https://github.com/openneuro-py/openneuro-py/issues"
         )
 
-    if not filename:
-        raise _reject("it is empty")
-    windows, posix = PureWindowsPath(filename), PurePosixPath(filename)
-    # `is_absolute()` misses drive-relative `C:x` and rooted `\\foo`; `anchor` doesn't
-    if windows.anchor or posix.anchor:
-        raise _reject("it is absolute")
-    if ".." in (*windows.parts, *posix.parts):
-        raise _reject('it contains a ".." component')
+    if reason := _invalid_path_reason(filename):
+        raise _reject(reason)
 
     outfile = target_dir / filename
     # `download()` hands us a resolved `target_dir`, but direct callers may not.
@@ -831,6 +839,7 @@ async def _download_files(
     stats: _DownloadStats,
     dataset_id: str,
     debug_hint: str,
+    cookies: RequestsCookieJar | None = None,
     show_progress: bool = True,
 ) -> list[tuple[str, _DownloadError]]:
     """Download files concurrently, returning a list of per-file failures."""
@@ -887,7 +896,8 @@ async def _download_files(
         # Restricted datasets need the API token on the file requests too, not
         # just on the GraphQL query that hands out the URLs (gh-367).
         # The jar is domain-scoped, so pre-signed S3 URLs never see the token.
-        client.cookies.update(auth_cookies())
+        if cookies:
+            client.cookies.update(cookies)
         with _make_progress(enabled=show_progress) as progress:
             overall_task = progress.add_task("Overall", total=total_bytes)
             context = _DownloadContext(
@@ -1187,6 +1197,70 @@ def _is_valid_metadata_timeout(timeout: float) -> bool:
     return timeout > 0 and math.isfinite(timeout)
 
 
+def _validate_metadata_options(
+    *, max_retries: int, metadata_timeout: float, source: Source | None
+) -> Source:
+    if max_retries < 0:
+        raise ValueError("max_retries must be at least 0.")
+    if not _is_valid_metadata_timeout(metadata_timeout):
+        raise ValueError("metadata_timeout must be positive and finite.")
+    return get_source(source)
+
+
+def list_files(
+    *,
+    dataset: str,
+    tag: str | None = None,
+    max_retries: int = 5,
+    metadata_timeout: float = 15.0,
+    source: Source | None = None,
+) -> list[str]:
+    """List all files in a dataset snapshot without downloading their contents.
+
+    Parameters
+    ----------
+    dataset
+        OpenNeuro dataset ID, for example `ds000246`.
+    tag
+        OpenNeuro revision to list. If omitted, use the latest snapshot
+        available from the selected source. NEMAR only serves the revision
+        it currently mirrors.
+    max_retries
+        Number of retries for transient metadata request failures.
+    metadata_timeout
+        Timeout in seconds for each metadata request.
+    source
+        Either `"openneuro"` or `"nemar"`. If omitted, use `OPENNEURO_SOURCE`,
+        falling back to `"openneuro"`.
+
+    Returns
+    -------
+    Dataset-relative file paths in snapshot order, including hidden files
+    and files without download URLs. Directory entries are omitted.
+
+    """
+    source = _validate_metadata_options(
+        max_retries=max_retries, metadata_timeout=metadata_timeout, source=source
+    )
+    snapshot = _metadata.get_snapshot(
+        dataset_id=dataset,
+        tag=tag,
+        source=source,
+        max_retries=max_retries,
+        metadata_timeout=metadata_timeout,
+    )
+    paths = []
+    for file in snapshot.files:
+        if file.directory:
+            continue
+        if reason := _invalid_path_reason(file.filename):
+            raise UserError(
+                f"The file list for {dataset} contains an unusable path ({reason})."
+            )
+        paths.append(file.filename)
+    return paths
+
+
 def download(
     *,
     dataset: str,
@@ -1298,13 +1372,11 @@ def download(
         without changing logging, warnings, or the download summary.
 
     """
-    if max_retries < 0:
-        raise ValueError("max_retries must be at least 0.")
     if max_concurrent_downloads < 1:
         raise ValueError("max_concurrent_downloads must be at least 1.")
-    if not _is_valid_metadata_timeout(metadata_timeout):
-        raise ValueError("metadata_timeout must be positive and finite.")
-    source = get_source(source)
+    source = _validate_metadata_options(
+        max_retries=max_retries, metadata_timeout=metadata_timeout, source=source
+    )
 
     greeting = _unicode(
         f"Hello! This is openneuro-py {__version__}.", emoji="👋", end=""
@@ -1320,7 +1392,10 @@ def download(
     target_dir = target_dir.expanduser().resolve()
 
     retry_backoff = 0.5  # seconds
+    # Keep one identity across snapshot queries, retries, and file transfers.
+    cookies = auth_cookies() if source == "openneuro" else None
     metadata = _metadata.get_snapshot(
+        cookies=cookies,
         dataset_id=dataset,
         tag=tag,
         source=source,
@@ -1396,6 +1471,7 @@ def download(
         max_concurrent_downloads=max_concurrent_downloads,
         stats=stats,
         dataset_id=dataset,
+        cookies=cookies,
         debug_hint=_metadata.debug_hint(dataset_id=dataset, tag=tag, source=source),
         show_progress=progress,
     )

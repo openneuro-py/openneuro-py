@@ -46,6 +46,12 @@ uvx openneuro-py download --dataset=ds000246 --tag=1.0.1
 Use a separate directory for each revision. If `openneuro-py` detects a
 different revision in the target directory, it stops rather than mixing them.
 
+To see which files are in that revision without downloading them:
+
+```shell
+uvx openneuro-py list-files --dataset=ds000246 --tag=1.0.1
+```
+
 ### Select files and directories
 
 Use `--include` to download just the photos from one participant's MEG session:
@@ -108,8 +114,10 @@ In OpenNeuro, go to **My Account → Obtain an API Key**. Then run:
 uvx openneuro-py login
 ```
 
-Paste the key at the prompt. You can now use the same commands as above
-for private datasets you have access to.
+Paste the key at the prompt to save it for future downloads.
+
+To use a key without saving it, set the `OPENNEURO_API_KEY` environment
+variable instead. Both the CLI and Python API prefer it over a saved key.
 
 ### Hide progress bars
 
@@ -156,6 +164,18 @@ on.download(
 
 Pass `progress=False` to `on.download()` to hide progress bars, including in
 notebooks. This doesn't change logging.
+
+### List files before downloading
+
+`on.list_files()` fetches only snapshot metadata and returns dataset-relative
+paths. To see the first ten files in revision `1.0.1`:
+
+```python
+import openneuro as on
+
+paths = on.list_files(dataset="ds000246", tag="1.0.1")
+print(paths[:10])
+```
 
 ### Logging
 

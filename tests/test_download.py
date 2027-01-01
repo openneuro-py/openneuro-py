@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -19,7 +20,6 @@ from rich.progress import Progress, TaskID
 from rich.text import Text
 
 import openneuro
-import openneuro._config
 from openneuro import _download, _http, _metadata, _verification
 from openneuro._download import (
     _download_file,
@@ -156,15 +156,12 @@ def test_doi_handling(tmp_path: Path):
 
 
 @pytest.mark.network
-def test_restricted_dataset(tmp_path: Path, openneuro_token: str):
-    """Test downloading a restricted dataset."""
-    with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
-        with patch("getpass.getpass", lambda _: openneuro_token):
-            openneuro._config.init_config()
-
-        # This is a restricted dataset that is only available if the API token
-        # was used correctly.
-        download(dataset="ds006412", include="README.txt", target_dir=tmp_path)
+@pytest.mark.restricted
+def test_restricted_dataset(tmp_path: Path):
+    """Download a restricted dataset using only environment authentication."""
+    if not os.getenv("OPENNEURO_API_KEY", "").strip():
+        pytest.skip("OPENNEURO_API_KEY environment variable not set")
+    download(dataset="ds006412", include="README.txt", target_dir=tmp_path)
 
     assert (tmp_path / "README.txt").exists()
 
@@ -178,7 +175,9 @@ def test_restricted_dataset(tmp_path: Path, openneuro_token: str):
         ("https://example.com/openneuro.org", False),
     ],
 )
-def test_auth_cookie_is_scoped_to_openneuro(tmp_path: Path, url: str, expected: bool):
+def test_auth_cookie_is_scoped_to_openneuro(
+    monkeypatch, capsys, url: str, expected: bool
+):
     """The API token must go to openneuro.org and nowhere else.
 
     Restricted datasets 403 on the file requests unless the token rides along
@@ -186,19 +185,19 @@ def test_auth_cookie_is_scoped_to_openneuro(tmp_path: Path, url: str, expected: 
     free to start redirecting elsewhere -- so the jar is domain-scoped rather
     than a plain dict, which cookielib would happily send to any host.
     """
-    with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
-        with patch("getpass.getpass", lambda _: "s3cr3t"):
-            openneuro._config.init_config()
-        jar = _http.auth_cookies()
+    monkeypatch.setenv("OPENNEURO_API_KEY", "s3cr3t")
+    jar = _http.auth_cookies()
+    announcement = capsys.readouterr().err
+    assert "Using API token" in announcement
+    assert "s3cr3t" not in announcement
 
     header = get_cookie_header(jar, niquests.Request("GET", url).prepare())
     assert header == ("accessToken=s3cr3t" if expected else None)
 
 
-def test_auth_cookie_empty_without_login(tmp_path: Path):
+def test_auth_cookie_empty_without_login():
     """Anonymous use must stay anonymous rather than raise."""
-    with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
-        assert list(_http.auth_cookies()) == []
+    assert list(_http.auth_cookies()) == []
 
 
 def _mock_response(
@@ -255,6 +254,45 @@ def _make_dataset_client(
     # session's jar, and awaiting is not part of that API.
     client.cookies = RequestsCookieJar()
     return client
+
+
+def test_download_keeps_credentials_across_retries(tmp_path, monkeypatch):
+    """Tag lookup, retries, and transfers use the key from the start of the download."""
+    monkeypatch.setenv("OPENNEURO_API_KEY", "initial")
+    snapshot = {
+        "id": "ds000117:1.0.0",
+        "files": [
+            {"id": "file", "filename": "file", "urls": ["https://openneuro.org/file"]}
+        ],
+    }
+    listing = {"dataset": {"snapshots": [{"id": snapshot["id"]}]}}
+    client = _make_dataset_client(bodies={"file": b"hello"})
+    with (
+        patch("niquests.Session.post") as post,
+        patch.object(
+            _http.time,
+            "sleep",
+            side_effect=lambda _: monkeypatch.setenv(
+                "OPENNEURO_API_KEY", "replacement"
+            ),
+        ),
+        patch("niquests.AsyncSession") as session,
+    ):
+        post.side_effect = [
+            MagicMock(status_code=503, headers={}),
+            MagicMock(status_code=200, json=lambda: {"data": listing}),
+            MagicMock(status_code=200, json=lambda: {"data": {"snapshot": snapshot}}),
+        ]
+        session.return_value.__aenter__.return_value = client
+        download(dataset="ds000117", tag="1.0.0", target_dir=tmp_path)
+
+    assert [call.kwargs["cookies"]["accessToken"] for call in post.call_args_list] == [
+        "initial",
+        "initial",
+        "initial",
+    ]
+    assert client.cookies["accessToken"] == "initial"
+    assert (tmp_path / "file").read_bytes() == b"hello"
 
 
 def _requested_ranges(client):
@@ -669,7 +707,6 @@ def test_signed_url_diagnostics(
     """Only requests, never diagnostics, may contain the signed URL."""
     monkeypatch.setattr(openneuro._console, "_RUNNING_FROM_CLI", cli)
     monkeypatch.setattr(openneuro._console.logger, "propagate", True)
-    monkeypatch.setattr(_download, "auth_cookies", RequestsCookieJar)
     url = (
         "https://fakeuser:fakepass@storage.invalid/privatekey"
         "?X-Amz-Signature=fakesig&token=faketoken#fakefragment"
@@ -738,7 +775,6 @@ def test_signed_url_diagnostics(
 def test_unsigned_url_diagnostics(tmp_path, monkeypatch, capsys, caplog, chunk, reason):
     """Keep useful categories, but an unsigned URL may redirect to a signed one."""
     monkeypatch.setattr(openneuro._console.logger, "propagate", True)
-    monkeypatch.setattr(_download, "auth_cookies", RequestsCookieJar)
     url = "https://openneuro.org/crn/data.bin"
     file = DatasetFile(filename="data.bin", urls=[url], size=1000, id="data")
     client = _make_dataset_client(bodies={})
@@ -2644,8 +2680,9 @@ def test_source_cli_option_rejects_unknown():
 
 
 def test_download_uses_source_env_var(tmp_path, monkeypatch, capsys):
-    """Use the configured mirror without assuming its version is an OpenNeuro tag."""
+    """Use the configured mirror's own version and ignore OpenNeuro credentials."""
     monkeypatch.setenv("OPENNEURO_SOURCE", "nemar")
+    monkeypatch.setenv("OPENNEURO_API_KEY", "bad\nkey")
     files = [
         _snapshot_file("unknown", annexed=True),
         DatasetFile(id="new", filename="new", urls=["https://x/new"]),

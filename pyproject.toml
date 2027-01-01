@@ -54,7 +54,10 @@ packages = ["src/openneuro"]
 
 [tool.pytest]
 addopts = ["--durations=10", "--tb=short", "-ra", "-vv"]
-markers = ["network: contacts external services such as OpenNeuro or NEMAR"]
+markers = [
+  "network: contacts external services such as OpenNeuro or NEMAR",
+  "restricted: uses OPENNEURO_API_KEY to access a restricted dataset",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "D", "I", "UP"]
