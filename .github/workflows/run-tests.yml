@@ -16,14 +16,15 @@ concurrency:
 
 jobs:
   minimum-dependencies:
+    timeout-minutes: 15
     name: Minimum dependencies (3.11, ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: '3.11'
       - name: Install minimum runtime dependencies
@@ -37,6 +38,7 @@ jobs:
         run: uv run --no-sync pytest -m "not network"
 
   test:
+    timeout-minutes: 45
     name: test (${{ matrix.python-version || 'default' }}, ${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -54,11 +56,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: astral-sh/setup-uv@v10.4.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install project and test dependencies
@@ -83,7 +85,7 @@ jobs:
         if: github.event_name != 'pull_request' || matrix.network-on-pr
         run: uv run --no-sync pytest -m "network and not restricted"
       - name: Test restricted download with environment authentication
-        if: github.event_name != 'pull_request' || matrix.network-on-pr
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
           OPENNEURO_API_KEY: ${{ secrets.OPENNEURO_TEST_TOKEN }}
         run: uv run --no-sync pytest -m restricted

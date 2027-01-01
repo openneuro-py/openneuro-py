@@ -36,18 +36,30 @@ your `OPENNEURO_API_KEY` environment variable. It skips if the key is unset
 or blank and requires access to `ds006412` otherwise.
 
 CI runs `uv run pytest -m "network and not restricted"` without credentials.
-Only the separate `uv run pytest -m restricted` step maps the existing
+Only pushes to `main` or tags and manual workflow runs include the
+`uv run pytest -m restricted` step. That step alone maps the
 `OPENNEURO_TEST_TOKEN` GitHub Actions secret to `OPENNEURO_API_KEY`.
 
 ## Check your changes
 
 ```shell
-uv run ruff check
-uv run ruff format --check
-uv run ty check
+uv run --locked ruff check
+uv run --locked ruff format --check
+uv run --locked ty check
 ```
 
 Use `uv run ruff format` to apply formatting changes.
+
+For workflow or Dependabot changes, Lefthook runs
+[jactionlint](https://jactionlint.jdx.dev/) using the version installed by
+`uv sync --locked`. To run it without the hook:
+
+```shell
+uv run --locked jactionlint --shellcheck=
+```
+
+CI also checks embedded shell scripts with ShellCheck. If you have ShellCheck
+on your PATH, omit `--shellcheck=` to run the same checks locally.
 
 ## Build the package
 
