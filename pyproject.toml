@@ -71,4 +71,4 @@ ignore = [
 ]
 
 [tool.ty.src]
-include = ["src"]
+include = ["src", "tests"]

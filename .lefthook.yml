@@ -40,8 +40,11 @@ pre-commit:
 
     # Stage 3: Type checking
     - name: type-check
-      glob: "src/**/*.py"
-      run: uv run ty check {staged_files}
+      glob:
+        - "src/**/*.py"
+        - "tests/*.py"
+        - "tests/**/*.py"
+      run: uv run --locked ty check
 
 post-merge:
   commands:

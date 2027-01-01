@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import niquests
 import pytest
+from niquests.cookies import RequestsCookieJar
 from typer.testing import CliRunner
 
 from openneuro import _cli, _config, _metadata, _nemar
@@ -144,7 +145,7 @@ def test_download_retries(download_args, snapshot):
     """Keep the per-file report and just one summary, without the signed URL."""
     with patch("niquests.AsyncSession") as session, patch("asyncio.sleep"):
         client = session.return_value.__aenter__.return_value
-        client.cookies = niquests.cookies.RequestsCookieJar()
+        client.cookies = RequestsCookieJar()
         client.get.side_effect = niquests.ConnectionError(_URL)
         err = _failure([*download_args, "--max-retries=1"])
     assert client.get.await_count == 2

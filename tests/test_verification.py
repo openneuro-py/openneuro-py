@@ -58,7 +58,8 @@ def test_make_hasher_plain_algorithms(algorithm, reference):
 def test_make_hasher_rejects_unknown():
     """An unrecognised algorithm is refused rather than silently ignored."""
     with pytest.raises(ValueError, match="Unknown checksum algorithm"):
-        _verification.make_hasher("crc32", size=1)  # type: ignore[arg-type]
+        # Deliberately pass an unsupported algorithm to test runtime validation.
+        _verification.make_hasher("crc32", size=1)  # ty: ignore[invalid-argument-type]
 
 
 def test_resume_git_blob(tmp_path):
