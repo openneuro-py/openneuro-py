@@ -9,6 +9,13 @@ pre-commit:
       group:
         parallel: true
         jobs:
+          - name: jactionlint
+            glob:
+              - ".github/workflows/*.{yml,yaml}"
+              - ".github/dependabot.{yml,yaml}"
+              - ".github/jactionlint.{yml,yaml}"
+            run: uv run --locked jactionlint --shellcheck="${JACTIONLINT_SHELLCHECK:-}"
+
           - name: ruff-lint
             glob: "*.py"
             run: uv run ruff check --fix {staged_files}
