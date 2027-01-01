@@ -73,7 +73,11 @@ def test_unmatched_include(download_args, snapshot):
     ("message", "expected"),
     [
         ("You do not have access to read this dataset.", "openneuro-py login"),
-        (_URL, "Query failed"),
+        (
+            f"Internal server error: {_URL}",
+            "OpenNeuro returned an error while retrieving metadata for ds000117. "
+            "Try again later.",
+        ),
         (f"502 {_URL}", "server error"),
     ],
 )

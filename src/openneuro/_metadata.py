@@ -336,7 +336,7 @@ def _retry_request(
             raise UserError(f"OpenNeuro denied access when {what}. {_ACCESS_HINT}")
         raise UserError(
             f'Query failed when {what}: "{error_message}"',
-            cli_message=f"Query failed when {what}. Check the dataset ID and access.",
+            cli_message=f"OpenNeuro returned an error while {what}. Try again later.",
         )
     data = response_json["data"]
     if data is None or ("dataset" in data and data["dataset"] is None):
