@@ -52,6 +52,21 @@ def test_config(tmp_path: Path):
         assert get_token() == "test"
 
 
+@pytest.mark.parametrize("blank", ["", "  \t"])
+def test_env_api_key(monkeypatch, blank):
+    """Environment auth bypasses disk and leaves interactive login independent."""
+    monkeypatch.setenv("OPENNEURO_API_KEY", "  env-key\n")
+    assert get_token() == "env-key"
+    assert not openneuro._config.CONFIG_PATH.exists()
+
+    with mock.patch("getpass.getpass", return_value="saved"):
+        openneuro.login()
+    with mock.patch("openneuro._config.load_config", side_effect=AssertionError):
+        assert get_token() == "env-key"
+    monkeypatch.setenv("OPENNEURO_API_KEY", blank)
+    assert get_token() == "saved"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file modes")
 @pytest.mark.parametrize("existing", [False, True])
 def test_login_permissions(tmp_path: Path, existing: bool):

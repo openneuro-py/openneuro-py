@@ -22,7 +22,10 @@ from openneuro._http import (
 from openneuro._models import Checksum, DatasetFile, Snapshot
 
 gql_url = f"{OPENNEURO_URL_PREFIX}graphql"
-_ACCESS_HINT = "Check your permissions or run 'openneuro-py login' to set your API key."
+_ACCESS_HINT = (
+    "Check your permissions and OPENNEURO_API_KEY, or run 'openneuro-py login' "
+    "if the variable is unset."
+)
 
 dataset_query_template = string.Template(
     """

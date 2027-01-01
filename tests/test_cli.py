@@ -19,10 +19,8 @@ _SNAPSHOT = {
 
 
 @pytest.fixture
-def download_args(tmp_path, monkeypatch):
-    """Use a private destination and never read real credentials or defaults."""
-    monkeypatch.setattr(_config, "CONFIG_PATH", tmp_path / "config.json")
-    monkeypatch.delenv("OPENNEURO_SOURCE", raising=False)
+def download_args(tmp_path):
+    """Use a private download destination."""
     return [
         "download",
         "--dataset=ds000117",
@@ -60,6 +58,17 @@ def test_invalid_source(download_args):
     assert not result.stdout
     assert "OPENNEURO_SOURCE" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_env_auth(download_args, monkeypatch):
+    """Send the environment key to OpenNeuro without printing or saving it."""
+    monkeypatch.setenv("OPENNEURO_API_KEY", "cli-secret")
+    with patch("niquests.Session.post") as post:
+        post.return_value.status_code = 403
+        err = _failure(download_args)
+    assert "HTTP 403" in err
+    assert post.call_args.kwargs["cookies"]["accessToken"] == "cli-secret"
+    assert not _config.CONFIG_PATH.exists()
 
 
 def test_unmatched_include(download_args, snapshot):

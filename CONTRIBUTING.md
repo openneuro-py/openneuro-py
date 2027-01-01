@@ -31,8 +31,13 @@ external services:
 uv run pytest -m network
 ```
 
-The restricted dataset test skips unless you set `OPENNEURO_TEST_TOKEN`
-to an OpenNeuro API key with access to the test dataset.
+All tests ignore your saved login. Only the restricted dataset test uses
+your `OPENNEURO_API_KEY` environment variable. It skips if the key is unset
+or blank and requires access to `ds006412` otherwise.
+
+CI runs `uv run pytest -m "network and not restricted"` without credentials.
+Only the separate `uv run pytest -m restricted` step maps the existing
+`OPENNEURO_TEST_TOKEN` GitHub Actions secret to `OPENNEURO_API_KEY`.
 
 ## Check your changes
 

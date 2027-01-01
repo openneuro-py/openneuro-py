@@ -108,8 +108,10 @@ In OpenNeuro, go to **My Account → Obtain an API Key**. Then run:
 uvx openneuro-py login
 ```
 
-Paste the key at the prompt. You can now use the same commands as above
-for private datasets you have access to.
+Paste the key at the prompt to save it for future downloads.
+
+To use a key without saving it, set the `OPENNEURO_API_KEY` environment
+variable instead. Both the CLI and Python API prefer it over a saved key.
 
 ### Hide progress bars
 

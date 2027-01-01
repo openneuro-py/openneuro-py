@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -19,7 +20,6 @@ from rich.progress import Progress, TaskID
 from rich.text import Text
 
 import openneuro
-import openneuro._config
 from openneuro import _download, _http, _metadata, _verification
 from openneuro._download import (
     _download_file,
@@ -156,15 +156,12 @@ def test_doi_handling(tmp_path: Path):
 
 
 @pytest.mark.network
-def test_restricted_dataset(tmp_path: Path, openneuro_token: str):
-    """Test downloading a restricted dataset."""
-    with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
-        with patch("getpass.getpass", lambda _: openneuro_token):
-            openneuro._config.init_config()
-
-        # This is a restricted dataset that is only available if the API token
-        # was used correctly.
-        download(dataset="ds006412", include="README.txt", target_dir=tmp_path)
+@pytest.mark.restricted
+def test_restricted_dataset(tmp_path: Path):
+    """Download a restricted dataset using only environment authentication."""
+    if not os.getenv("OPENNEURO_API_KEY", "").strip():
+        pytest.skip("OPENNEURO_API_KEY environment variable not set")
+    download(dataset="ds006412", include="README.txt", target_dir=tmp_path)
 
     assert (tmp_path / "README.txt").exists()
 
@@ -178,7 +175,9 @@ def test_restricted_dataset(tmp_path: Path, openneuro_token: str):
         ("https://example.com/openneuro.org", False),
     ],
 )
-def test_auth_cookie_is_scoped_to_openneuro(tmp_path: Path, url: str, expected: bool):
+def test_auth_cookie_is_scoped_to_openneuro(
+    monkeypatch, capsys, url: str, expected: bool
+):
     """The API token must go to openneuro.org and nowhere else.
 
     Restricted datasets 403 on the file requests unless the token rides along
@@ -186,19 +185,19 @@ def test_auth_cookie_is_scoped_to_openneuro(tmp_path: Path, url: str, expected: 
     free to start redirecting elsewhere -- so the jar is domain-scoped rather
     than a plain dict, which cookielib would happily send to any host.
     """
-    with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
-        with patch("getpass.getpass", lambda _: "s3cr3t"):
-            openneuro._config.init_config()
-        jar = _http.auth_cookies()
+    monkeypatch.setenv("OPENNEURO_API_KEY", "s3cr3t")
+    jar = _http.auth_cookies(announce=True)
+    announcement = capsys.readouterr().err
+    assert "Using API token" in announcement
+    assert "s3cr3t" not in announcement
 
     header = get_cookie_header(jar, niquests.Request("GET", url).prepare())
     assert header == ("accessToken=s3cr3t" if expected else None)
 
 
-def test_auth_cookie_empty_without_login(tmp_path: Path):
+def test_auth_cookie_empty_without_login():
     """Anonymous use must stay anonymous rather than raise."""
-    with patch.object(openneuro._config, "CONFIG_PATH", tmp_path / ".openneuro"):
-        assert list(_http.auth_cookies()) == []
+    assert list(_http.auth_cookies()) == []
 
 
 def _mock_response(

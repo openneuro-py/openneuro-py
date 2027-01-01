@@ -114,7 +114,7 @@ def load_config() -> dict[str, str]:
 
 
 def get_token() -> str:
-    """Get the OpenNeuro API token if configured with the 'login' command.
+    """Prefer OPENNEURO_API_KEY over the token saved by interactive login.
 
     Returns
     -------
@@ -126,6 +126,8 @@ def get_token() -> str:
         When no token has been configured yet.
 
     """
+    if token := os.getenv("OPENNEURO_API_KEY", "").strip():
+        return token
     if not CONFIG_PATH.exists():
         raise ValueError(
             'No configuration file found. Run "openneuro-py login" to create it.'
