@@ -58,6 +58,7 @@ from openneuro._config import Source, get_source, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
 from openneuro._console import unicode_ok as unicode_ok
+from openneuro._errors import UserError
 from openneuro._http import (
     OPENNEURO_URL_PREFIX,
     RetryReason,
@@ -804,7 +805,7 @@ def _validated_outfile(filename: str, *, target_dir: Path, dataset_id: str) -> P
     """
 
     def _reject(why: str) -> RuntimeError:
-        return RuntimeError(
+        return UserError(
             f"The file list for {dataset_id} contains the unusable path "
             f"{filename!r} ({why}), which would be written outside the "
             f"download directory {target_dir}. Please open an issue at "
@@ -1046,10 +1047,9 @@ def _get_local_tag(*, dataset_id: str, dataset_dir: Path) -> str | None:
         return None
 
     if "DatasetDOI" not in local_json:
-        raise RuntimeError(
+        raise UserError(
             'Local "dataset_description.json" does not contain '
-            '"DatasetDOI" field. Are you sure this is the '
-            "correct directory?"
+            '"DatasetDOI". Check the target directory.'
         )
 
     local_doi = local_json["DatasetDOI"]
@@ -1066,13 +1066,13 @@ def _get_local_tag(*, dataset_id: str, dataset_dir: Path) -> str | None:
     nemar_doi = _NEMAR_DOI_RE.match(local_doi)
     match = openneuro_doi or nemar_doi
     if match is None or match["number"] != dataset_id.removeprefix("ds"):
-        raise RuntimeError(
-            f"The existing dataset in the target directory "
-            f"appears to be different from the one you "
-            f'requested to download. "DatasetDOI" field in '
-            f'local "dataset_description.json": '
-            f"{local_json['DatasetDOI']}. "
-            f"Requested dataset: {dataset_id}"
+        message = (
+            f"The existing dataset in the target directory appears to be different "
+            f"from {dataset_id}."
+        )
+        raise UserError(
+            f"{message} Local DatasetDOI: {local_doi}",
+            cli_message=f"{message} Choose a different target directory.",
         )
 
     if openneuro_doi is None:
@@ -1114,9 +1114,10 @@ def _print_download_failures(failures: list[tuple[str, _DownloadError]]) -> None
         "https://github.com/openneuro-py/openneuro-py/issues",
         cli_only=True,
     )
-    raise RuntimeError(
+    raise UserError(
         f"Failed to download {n} {noun}. "
-        "Re-run this command to retry; already-downloaded files will be skipped."
+        "Re-run this command to retry; already-downloaded files will be skipped.",
+        cli_message="",
     )
 
 
@@ -1372,10 +1373,8 @@ def download(
                 )
             elif local_tag != tag:
                 raise FileExistsError(
-                    f"You requested to download {label.lower()} {tag}, but "
-                    f"revision {local_tag} exists locally in the designated "
-                    f"target directory. Please either remove this dataset or "
-                    f"specify a different target directory, and try again."
+                    f"You requested {label.lower()} {tag}, but revision {local_tag} "
+                    "exists locally. Choose a different target directory."
                 )
 
     files = _planning.select_files(metadata.files, include=include, exclude=exclude)

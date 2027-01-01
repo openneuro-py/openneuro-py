@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Never
 
 import typer
 
@@ -6,8 +6,15 @@ import openneuro
 import openneuro._console
 from openneuro._config import Source
 from openneuro._download import _is_valid_metadata_timeout, download, login
+from openneuro._errors import UserError, UserInputError
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
+
+
+def _fail(message: str) -> Never:
+    if message:  # A failed batch has already printed its summary.
+        typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(code=1) from None
 
 
 @app.command(name="download")
@@ -125,26 +132,40 @@ def download_cli(
         verify = "nemar"
     else:
         verify = True
-    download(
-        dataset=dataset,
-        tag=tag,
-        target_dir=target_dir,
-        include=include,
-        exclude=exclude,
-        verify_hash=verify,
-        verify_size=verify_size,
-        max_retries=max_retries,
-        max_concurrent_downloads=max_concurrent_downloads,
-        metadata_timeout=metadata_timeout,
-        source=source,
-        progress=not no_progress,
-    )
+    try:
+        download(
+            dataset=dataset,
+            tag=tag,
+            target_dir=target_dir,
+            include=include,
+            exclude=exclude,
+            verify_hash=verify,
+            verify_size=verify_size,
+            max_retries=max_retries,
+            max_concurrent_downloads=max_concurrent_downloads,
+            metadata_timeout=metadata_timeout,
+            source=source,
+            progress=not no_progress,
+        )
+    except UserError as exc:
+        _fail(exc.cli_message)
+    except (
+        UserInputError,
+        FileExistsError,
+        NotADirectoryError,
+        IsADirectoryError,
+        PermissionError,
+    ) as exc:
+        _fail(str(exc) or type(exc).__name__)
 
 
 @app.command(name="login")
 def login_cli() -> None:
     """Login to OpenNeuro and store an access token."""
-    login()
+    try:
+        login()
+    except OSError as exc:
+        _fail(f"Could not save the OpenNeuro configuration: {exc}")
 
 
 def show_version_callback(show_version: bool) -> None:

@@ -22,6 +22,7 @@ from niquests.cookies import RequestsCookieJar
 
 from openneuro import __version__, _config
 from openneuro._console import _write_retry, cprint
+from openneuro._errors import UserError
 
 _T = TypeVar("_T")
 
@@ -208,7 +209,7 @@ def retry_sync(
         if retry_reason is None:
             return result
         if retries_left <= 0:
-            raise RuntimeError(
+            raise UserError(
                 f"{retry_reason.reason} when {what}{failed_after(max_retries)}."
             )
         delay = retry_reason.delay(retry_backoff)

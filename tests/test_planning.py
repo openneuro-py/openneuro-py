@@ -48,18 +48,15 @@ def test_pattern_inputs():
 @pytest.mark.parametrize(
     ("pattern", "extra"),
     [
-        ("file.tx", "Perhaps you mean one of these paths:\n- file.txt\n"),
-        ("file.tx?z", "There were no similar filenames found in the metadata. "),
+        ("file.tx", " Did you mean 'file.txt'?"),
+        ("file.tx?z", ""),
     ],
 )
 def test_unmatched_include(pattern: str, extra: str):
     """Even after a match, report missing paths and suggest only literal fixes."""
     with pytest.raises(RuntimeError) as exc:
         _selected_files({"file.txt"}, include=["*.txt", pattern])
-    assert str(exc.value) == (
-        f"Could not find path in the dataset:\n- {pattern}\n{extra}"
-        "Please check your includes."
-    )
+    assert str(exc.value) == f"No files matched {pattern!r}.{extra}"
 
 
 def test_essential_dataset_files():

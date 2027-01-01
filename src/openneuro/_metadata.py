@@ -8,8 +8,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from openneuro import _config, _nemar
+from openneuro import _nemar
 from openneuro._config import Source
+from openneuro._errors import UserError
 from openneuro._http import (
     OPENNEURO_URL_PREFIX,
     RetryReason,
@@ -21,6 +22,7 @@ from openneuro._http import (
 from openneuro._models import Checksum, DatasetFile, Snapshot
 
 gql_url = f"{OPENNEURO_URL_PREFIX}graphql"
+_ACCESS_HINT = "Check your permissions or run 'openneuro-py login' to set your API key."
 
 dataset_query_template = string.Template(
     """
@@ -139,10 +141,14 @@ def _safe_query(
     if response is None:
         return None, reason
 
+    if response.status_code in (401, 403):
+        raise UserError(
+            f"OpenNeuro denied access (HTTP {response.status_code}). {_ACCESS_HINT}"
+        )
     try:
         response_json = response.json()
     except json.JSONDecodeError:
-        raise RuntimeError(f"GraphQL request failed (HTTP {response.status_code})")
+        raise UserError(f"GraphQL request failed (HTTP {response.status_code})")
 
     return response_json, None
 
@@ -158,7 +164,7 @@ def _check_snapshot_exists(
     query = all_snapshots_query_template.substitute(dataset_id=dataset_id)
     response_json = _retry_request(
         query,
-        what="fetching list of snapshots",
+        what=f"listing snapshots for {dataset_id}",
         timeout=metadata_timeout,
         max_retries=max_retries,
         retry_backoff=retry_backoff,
@@ -167,10 +173,11 @@ def _check_snapshot_exists(
     raw_snapshots = response_json["data"]["dataset"]["snapshots"]
     tags = [s["id"].replace(f"{dataset_id}:", "") for s in raw_snapshots]
 
+    if not tags:
+        raise UserError(f"No snapshots available for {dataset_id}.")
     if tag not in tags:
-        raise RuntimeError(
-            f'The requested snapshot with the tag "{tag}" '
-            f"does not exist for dataset {dataset_id}. "
+        raise UserError(
+            f'The snapshot "{tag}" does not exist for {dataset_id}. '
             f"Existing tags: {', '.join(tags)}"
         )
 
@@ -273,17 +280,24 @@ def _get_openneuro_metadata(
         raw = response_json["data"]["dataset"]["latestSnapshot"]
     else:
         raw = response_json["data"]["snapshot"]
+    if raw is None:
+        raise UserError(
+            f"No snapshot available for {dataset_id}. "
+            "Check the dataset ID and requested revision."
+        )
     try:
         snapshot = Snapshot.model_validate(raw)
     except ValidationError as e:
         sanitized_details = json.dumps(
             e.errors(include_input=False), indent=2, default=str
         )
-        raise RuntimeError(
+        message = (
             "The OpenNeuro API returned an unexpected response. "
             "Please open an issue at "
-            "https://github.com/openneuro-py/openneuro-py/issues\n\n"
-            f"Validation details: {sanitized_details}"
+            "https://github.com/openneuro-py/openneuro-py/issues"
+        )
+        raise UserError(
+            f"{message}\n\nValidation details: {sanitized_details}", cli_message=message
         ) from e
 
     for file in snapshot.files:
@@ -306,35 +320,25 @@ def _retry_request(
                 or error_message.endswith("due to timeout")
                 or error_message == "fetch failed"
             ):
-                return None, RetryReason(reason=f"Server error ({error_message})")
+                # Server messages may contain signed URLs, even on retries.
+                return None, RetryReason(reason="OpenNeuro server error")
         return response_json, retry_reason
 
     response_json = retry_sync(
         attempt, what=what, max_retries=max_retries, retry_backoff=retry_backoff
     )
     if response_json is None:
-        raise RuntimeError(f"Error when {what}.")
+        raise UserError(f"Error when {what}.")
     assert isinstance(response_json, dict)
     if "errors" in response_json:
         error_message = response_json["errors"][0]["message"]
         if error_message == "You do not have access to read this dataset.":
-            try:
-                # Do we have an API token?
-                _config.get_token()
-                raise RuntimeError(
-                    "We were not permitted to download "
-                    f"this dataset ({what}). Perhaps your user "
-                    "does not have access to it, or "
-                    "your API token is wrong."
-                )
-            except ValueError as e:
-                # We don't have an API token.
-                raise RuntimeError(
-                    "It seems that this is a restricted "
-                    f"dataset ({what}). However, your API token is "
-                    "not configured properly, so we could "
-                    f"not log you in. {e}"
-                )
-        else:
-            raise RuntimeError(f'Query failed when {what}: "{error_message}"')
+            raise UserError(f"OpenNeuro denied access when {what}. {_ACCESS_HINT}")
+        raise UserError(
+            f'Query failed when {what}: "{error_message}"',
+            cli_message=f"OpenNeuro returned an error while {what}. Try again later.",
+        )
+    data = response_json["data"]
+    if data is None or ("dataset" in data and data["dataset"] is None):
+        raise UserError("Dataset not found. Check the dataset ID and your access.")
     return response_json
