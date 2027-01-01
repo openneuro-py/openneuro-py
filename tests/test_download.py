@@ -2643,8 +2643,9 @@ def test_source_cli_option_rejects_unknown():
 
 
 def test_download_uses_source_env_var(tmp_path, monkeypatch, capsys):
-    """Use the configured mirror without assuming its version is an OpenNeuro tag."""
+    """Use the configured mirror's own version and ignore OpenNeuro credentials."""
     monkeypatch.setenv("OPENNEURO_SOURCE", "nemar")
+    monkeypatch.setenv("OPENNEURO_API_KEY", "bad\nkey")
     files = [
         _snapshot_file("unknown", annexed=True),
         DatasetFile(id="new", filename="new", urls=["https://x/new"]),

@@ -71,10 +71,10 @@ def test_env_auth(download_args, monkeypatch):
     assert not _config.CONFIG_PATH.exists()
 
 
-@pytest.mark.parametrize("control", ["\n", "\r", "\t", "\x1b", "\x7f"])
-def test_invalid_env_key(download_args, monkeypatch, control):
+@pytest.mark.parametrize("invalid", ["\n", "\r", "\t", "\x1b", "\x7f", "—", "”"])
+def test_invalid_env_key(download_args, monkeypatch, invalid):
     """Reject malformed keys before sending a request or revealing either part."""
-    monkeypatch.setenv("OPENNEURO_API_KEY", f"first-part{control}last-part")
+    monkeypatch.setenv("OPENNEURO_API_KEY", f"first-part{invalid}last-part")
     with patch("niquests.Session.post") as post:
         post.return_value.status_code = 403
         err = _failure(download_args)
