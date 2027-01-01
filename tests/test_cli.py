@@ -19,10 +19,8 @@ _SNAPSHOT = {
 
 
 @pytest.fixture
-def download_args(tmp_path, monkeypatch):
-    """Use a private destination and never read real credentials or defaults."""
-    monkeypatch.setattr(_config, "CONFIG_PATH", tmp_path / "config.json")
-    monkeypatch.delenv("OPENNEURO_SOURCE", raising=False)
+def download_args(tmp_path):
+    """Use a private download destination."""
     return [
         "download",
         "--dataset=ds000117",
@@ -60,6 +58,30 @@ def test_invalid_source(download_args):
     assert not result.stdout
     assert "OPENNEURO_SOURCE" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_env_auth(download_args, monkeypatch):
+    """Send the environment key to OpenNeuro without printing or saving it."""
+    monkeypatch.setenv("OPENNEURO_API_KEY", "cli-secret")
+    with patch("niquests.Session.post") as post:
+        post.return_value.status_code = 403
+        err = _failure(download_args)
+    assert "HTTP 403" in err
+    assert post.call_args.kwargs["cookies"]["accessToken"] == "cli-secret"
+    assert not _config.CONFIG_PATH.exists()
+
+
+@pytest.mark.parametrize("invalid", ["\n", "\r", "\t", "\x1b", "\x7f", "—", "”"])
+def test_invalid_env_key(download_args, monkeypatch, invalid):
+    """Reject malformed keys before sending a request or revealing either part."""
+    monkeypatch.setenv("OPENNEURO_API_KEY", f"first-part{invalid}last-part")
+    with patch("niquests.Session.post") as post:
+        post.return_value.status_code = 403
+        err = _failure(download_args)
+    post.assert_not_called()
+    assert "OPENNEURO_API_KEY" in err
+    assert "first-part" not in err
+    assert "last-part" not in err
 
 
 def test_unmatched_include(download_args, snapshot):
@@ -121,10 +143,9 @@ def test_nemar_missing(download_args):
     assert "--source openneuro" in err
 
 
-def test_login_failure(tmp_path):
+def test_login_failure():
     """Report an unwritable configuration without leaking credentials."""
     with (
-        patch.object(_config, "CONFIG_PATH", tmp_path / "config.json"),
         patch("getpass.getpass", return_value="secret"),
         patch("os.replace", side_effect=PermissionError("Permission denied")),
     ):

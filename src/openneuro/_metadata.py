@@ -6,6 +6,7 @@ import shlex
 import string
 from typing import Any
 
+from niquests.cookies import RequestsCookieJar
 from pydantic import ValidationError
 
 from openneuro import _nemar
@@ -14,7 +15,6 @@ from openneuro._errors import UserError
 from openneuro._http import (
     OPENNEURO_URL_PREFIX,
     RetryReason,
-    auth_cookies,
     request_metadata,
     retry_sync,
     user_agent_header,
@@ -22,7 +22,10 @@ from openneuro._http import (
 from openneuro._models import Checksum, DatasetFile, Snapshot
 
 gql_url = f"{OPENNEURO_URL_PREFIX}graphql"
-_ACCESS_HINT = "Check your permissions or run 'openneuro-py login' to set your API key."
+_ACCESS_HINT = (
+    "Check your permissions and OPENNEURO_API_KEY, or run 'openneuro-py login' "
+    "if the variable is unset."
+)
 
 dataset_query_template = string.Template(
     """
@@ -123,11 +126,12 @@ def debug_hint(*, dataset_id: str, tag: str, source: Source) -> str:
 
 
 def _safe_query(
-    query: str, *, timeout: float | None = None
+    query: str,
+    *,
+    timeout: float | None = None,
+    cookies: RequestsCookieJar | None = None,
 ) -> tuple[dict[str, Any] | None, RetryReason | None]:
     """Run a GraphQL query, returning the JSON or why it is worth retrying."""
-    cookies = auth_cookies(announce=True)
-
     response, reason = request_metadata(
         lambda client: client.post(
             gql_url,
@@ -155,6 +159,7 @@ def _safe_query(
 
 def _check_snapshot_exists(
     *,
+    cookies: RequestsCookieJar | None,
     dataset_id: str,
     tag: str,
     max_retries: int,
@@ -165,6 +170,7 @@ def _check_snapshot_exists(
     response_json = _retry_request(
         query,
         what=f"listing snapshots for {dataset_id}",
+        cookies=cookies,
         timeout=metadata_timeout,
         max_retries=max_retries,
         retry_backoff=retry_backoff,
@@ -187,6 +193,7 @@ def get_snapshot(
     dataset_id: str,
     tag: str | None = None,
     source: Source = "openneuro",
+    cookies: RequestsCookieJar | None = None,
     max_retries: int,
     retry_backoff: float = 0.5,
     metadata_timeout: float = 15.0,
@@ -205,6 +212,7 @@ def get_snapshot(
             metadata_timeout=metadata_timeout,
         )
     return _get_openneuro_metadata(
+        cookies=cookies,
         dataset_id=dataset_id,
         tag=tag,
         max_retries=max_retries,
@@ -250,6 +258,7 @@ def _openneuro_checksum(file: DatasetFile) -> Checksum | None:
 
 def _get_openneuro_metadata(
     *,
+    cookies: RequestsCookieJar | None,
     dataset_id: str,
     tag: str | None = None,
     max_retries: int,
@@ -261,6 +270,7 @@ def _get_openneuro_metadata(
         query = dataset_query_template.substitute(dataset_id=dataset_id)
     else:
         _check_snapshot_exists(
+            cookies=cookies,
             dataset_id=dataset_id,
             tag=tag,
             max_retries=max_retries,
@@ -272,6 +282,7 @@ def _get_openneuro_metadata(
     response_json = _retry_request(
         query,
         what=f"retrieving metadata for {dataset_id}",
+        cookies=cookies,
         timeout=metadata_timeout,
         max_retries=max_retries,
         retry_backoff=retry_backoff,
@@ -307,10 +318,18 @@ def _get_openneuro_metadata(
 
 
 def _retry_request(
-    query: str, *, what: str, timeout: float, max_retries: int, retry_backoff: float
+    query: str,
+    *,
+    what: str,
+    timeout: float,
+    max_retries: int,
+    retry_backoff: float,
+    cookies: RequestsCookieJar | None = None,
 ) -> dict[str, Any]:
     def attempt() -> tuple[dict[str, Any] | None, RetryReason | None]:
-        response_json, retry_reason = _safe_query(query, timeout=timeout)
+        response_json, retry_reason = _safe_query(
+            query, timeout=timeout, cookies=cookies
+        )
         # Sometimes we do get a response, but it contains a gateway timeout error
         # message (504 or 502 status code)
         if response_json is not None and "errors" in response_json:

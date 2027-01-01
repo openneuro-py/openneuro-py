@@ -113,26 +113,28 @@ def load_config() -> dict[str, str]:
     return config
 
 
-def get_token() -> str:
-    """Get the OpenNeuro API token if configured with the 'login' command.
+def get_token() -> str | None:
+    """Prefer OPENNEURO_API_KEY over the token saved by interactive login.
 
     Returns
     -------
-    The API token if configured.
+    The API token, or None for anonymous access.
 
     Raises
     ------
-    ValueError
-        When no token has been configured yet.
+    UserInputError
+        When the environment key contains non-ASCII or non-printable characters.
 
     """
-    if not CONFIG_PATH.exists():
-        raise ValueError(
-            'No configuration file found. Run "openneuro-py login" to create it.'
-        )
-    config = load_config()
-    if "apikey" not in config:
-        raise ValueError(
-            'No "apikey" in the configuration. Run "openneuro-py login" to set it.'
-        )
-    return config["apikey"]
+    if token := os.getenv("OPENNEURO_API_KEY", "").strip():
+        # HTTP header errors can include the entire cookie value.
+        if not (token.isascii() and token.isprintable()):
+            raise UserInputError(
+                "OPENNEURO_API_KEY must contain only printable ASCII characters."
+            )
+        return token
+    try:
+        return load_config().get("apikey")
+    except (FileNotFoundError, ValueError):
+        # A missing or malformed login file has always allowed anonymous use.
+        return None

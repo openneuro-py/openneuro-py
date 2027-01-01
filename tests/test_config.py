@@ -40,8 +40,7 @@ def test_config(tmp_path: Path):
     """Only login creates the missing configuration directories and file."""
     path = tmp_path / "nested" / "openneuro-py" / "config.json"
     with mock.patch.object(openneuro._config, "CONFIG_PATH", path):
-        with pytest.raises(ValueError, match="openneuro-py login"):
-            get_token()
+        assert get_token() is None
         assert not path.parent.exists()
 
         with mock.patch("getpass.getpass", lambda _: "test"):
@@ -52,11 +51,33 @@ def test_config(tmp_path: Path):
         assert get_token() == "test"
 
 
+@pytest.mark.parametrize("contents", ["{}", "invalid JSON"])
+def test_unusable_login(contents):
+    """Keep anonymous access when the saved login cannot supply a key."""
+    openneuro._config.CONFIG_PATH.write_text(contents, encoding="utf-8")
+    assert get_token() is None
+
+
+@pytest.mark.parametrize("blank", ["", "  \t"])
+def test_env_api_key(monkeypatch, blank):
+    """Environment auth bypasses disk and leaves interactive login independent."""
+    monkeypatch.setenv("OPENNEURO_API_KEY", "  env-key\n")
+    assert get_token() == "env-key"
+    assert not openneuro._config.CONFIG_PATH.exists()
+
+    with mock.patch("getpass.getpass", return_value="saved"):
+        openneuro.login()
+    with mock.patch("openneuro._config.load_config", side_effect=AssertionError):
+        assert get_token() == "env-key"
+    monkeypatch.setenv("OPENNEURO_API_KEY", blank)
+    assert get_token() == "saved"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX file modes")
 @pytest.mark.parametrize("existing", [False, True])
-def test_login_permissions(tmp_path: Path, existing: bool):
+def test_login_permissions(existing: bool):
     """Restrict access before writing the token, including on overwrite."""
-    path = tmp_path / "config.json"
+    path = openneuro._config.CONFIG_PATH
     if existing:
         path.write_text('{"apikey": "old"}', encoding="utf-8")
         path.chmod(0o644)
@@ -68,7 +89,6 @@ def test_login_permissions(tmp_path: Path, existing: bool):
         dump(config, file, **kwargs)
 
     with (
-        mock.patch.object(openneuro._config, "CONFIG_PATH", path),
         mock.patch("getpass.getpass", return_value="new"),
         mock.patch("json.dump", check_and_dump),
     ):
@@ -78,14 +98,13 @@ def test_login_permissions(tmp_path: Path, existing: bool):
 
 
 @pytest.mark.parametrize("failure", ["pathlib.Path.chmod", "json.dump", "os.replace"])
-def test_failed_login_preserves_config(tmp_path: Path, failure: str):
+def test_failed_login_preserves_config(failure: str):
     """Keep the original credentials and remove any temporary file on failure."""
-    path = tmp_path / "config.json"
+    path = openneuro._config.CONFIG_PATH
     original = b'{"endpoint": "https://openneuro.org/", "apikey": "old"}'
     path.write_bytes(original)
 
     with (
-        mock.patch.object(openneuro._config, "CONFIG_PATH", path),
         mock.patch("getpass.getpass", return_value="new"),
         mock.patch(failure, side_effect=PermissionError),
         pytest.raises(PermissionError),
@@ -93,7 +112,7 @@ def test_failed_login_preserves_config(tmp_path: Path, failure: str):
         openneuro.login()
 
     assert path.read_bytes() == original
-    assert list(tmp_path.iterdir()) == [path]
+    assert list(path.parent.iterdir()) == [path]
 
 
 @pytest.mark.parametrize(

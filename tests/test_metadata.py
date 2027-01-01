@@ -55,13 +55,6 @@ def test_snapshot_checksum_shapes(key, flags, size, expected):
 
 
 @pytest.fixture
-def _no_token():
-    """Stub out get_token so _safe_query skips authentication."""
-    with patch("openneuro._config.get_token", side_effect=ValueError):
-        yield
-
-
-@pytest.fixture
 def _mock_gql_response(request):
     """Patch niquests.Session to return a mock response from _safe_query.
 
@@ -91,7 +84,6 @@ def _mock_gql_response(request):
     [{"status_code": 200, "json_data": {"data": {"dataset": {}}}}],
     indirect=True,
 )
-@pytest.mark.usefixtures("_no_token")
 def test_safe_query_posts_json_payload(_mock_gql_response):
     """Test that _safe_query sends a correct JSON POST to the GraphQL endpoint."""
     result, retry_reason = _metadata._safe_query("query { test }")
@@ -103,7 +95,7 @@ def test_safe_query_posts_json_payload(_mock_gql_response):
         json={"query": "query { test }"},
         timeout=None,
         headers=_http.user_agent_header,
-        cookies={},
+        cookies=None,
         stream=True,
     )
 
@@ -126,7 +118,7 @@ def test_safe_query_posts_json_payload(_mock_gql_response):
     ],
     indirect=["_mock_gql_response"],
 )
-@pytest.mark.usefixtures("_no_token", "_mock_gql_response")
+@pytest.mark.usefixtures("_mock_gql_response")
 def test_safe_query_retries_on_retryable_status(expected: _http.RetryReason):
     """_safe_query reports why a retryable HTTP status is worth retrying."""
     result, retry_reason = _metadata._safe_query("query { test }")
@@ -136,7 +128,7 @@ def test_safe_query_retries_on_retryable_status(expected: _http.RetryReason):
 
 
 @pytest.mark.parametrize("source", ["openneuro", "nemar"])
-def test_truncated_metadata_responses(source, _no_token, capsys):
+def test_truncated_metadata_responses(source, capsys):
     """Keep a truncated 429's headers and retry a truncated 200's body."""
     replies = iter([(429, True), (200, True), (200, False)])
 
@@ -212,7 +204,7 @@ def test_retry_request_honours_retry_after():
     ],
     indirect=["_mock_gql_response"],
 )
-@pytest.mark.usefixtures("_no_token", "_mock_gql_response")
+@pytest.mark.usefixtures("_mock_gql_response")
 def test_safe_query_non_retryable_error(expected):
     """Keep the HTTP status and suggest login only for access failures."""
     with pytest.raises(RuntimeError, match=expected):
