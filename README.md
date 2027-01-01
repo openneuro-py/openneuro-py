@@ -159,6 +159,18 @@ on.download(
 Pass `progress=False` to `on.download()` to hide progress bars, including in
 notebooks. This doesn't change logging.
 
+### List files before downloading
+
+`on.list_files()` fetches only snapshot metadata and returns dataset-relative
+paths. To see the first ten files in revision `1.0.1`:
+
+```python
+import openneuro as on
+
+paths = on.list_files(dataset="ds000246", tag="1.0.1")
+print(paths[:10])
+```
+
 ### Logging
 
 To show only warnings and errors, set the log level before downloading:
