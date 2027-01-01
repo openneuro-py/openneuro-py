@@ -384,7 +384,7 @@ def get_checksums(
     mirrored_tag = snapshot.id.removeprefix(f"{dataset_id}:")
     if mirrored_tag != tag:
         cprint(
-            f"NEMAR mirrors revision {mirrored_tag} of {dataset_id}, but "
+            f"NEMAR reports snapshot {mirrored_tag} for {dataset_id}, but "
             f"revision {tag} is being downloaded, so its checksums do not "
             "apply. Continuing with OpenNeuro's own verification."
         )

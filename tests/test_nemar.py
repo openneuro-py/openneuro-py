@@ -513,14 +513,17 @@ def test_get_checksums_excludes_rewritten_files():
     assert "dataset_description.json" not in checksums
 
 
-def test_get_checksums_refuses_a_different_revision(capsys):
-    """A mirror that has fallen behind describes different bytes."""
-    with patch.object(_nemar, "_get_json", _fake_get_json(_cross_responses())):
-        # NEMAR mirrors 1.0.1 (per _METADATA); we are downloading 1.0.0.
+@pytest.mark.parametrize("metadata", [_METADATA, {}])
+def test_get_checksums_refuses_a_different_revision(capsys, metadata):
+    """A different or unknown mirror revision cannot vouch for the download."""
+    responses = _cross_responses(metadata)
+    with patch.object(_nemar, "_get_json", _fake_get_json(responses)):
         checksums = _nemar.get_checksums(dataset_id="ds000246", tag="1.0.0", **_KWARGS)
 
     assert checksums == {}
-    assert "do not apply" in capsys.readouterr().err
+    output = " ".join(capsys.readouterr().err.split())
+    assert "do not apply" in output
+    assert "revision v1.0.0" not in output
 
 
 def test_get_checksums_degrades_when_nemar_is_unavailable(capsys):
