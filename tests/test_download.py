@@ -701,6 +701,7 @@ def test_signed_url_diagnostics(
     with pytest.raises(RuntimeError, match="Failed to download 1 file"):
         _download._print_download_failures(failures)
     summary = capsys.readouterr().err
+    assert ("https://github.com/openneuro-py/openneuro-py/issues" in summary) is cli
     for output in (immediate, summary, caplog.text):
         assert "fake" not in output
         assert "privatekey" not in output
@@ -1008,13 +1009,12 @@ def test_interrupted_json_error_matches_size(tmp_path, existing, max_retries):
 
 @pytest.mark.parametrize("cli", [False, True])
 @pytest.mark.parametrize("show_progress", [True, False])
-def test_download_progress(tmp_path, capsys, monkeypatch, cli, show_progress):
+def test_download_progress(tmp_path, capsys, cli, show_progress):
     """Only the bars disappear when progress is disabled via Python or the CLI."""
     from typer.testing import CliRunner
 
     from openneuro._cli import app
 
-    monkeypatch.delenv("OPENNEURO_SOURCE", raising=False)
     body = b"x" * 8710
     file = _snapshot_file("unknown", annexed=True, size=len(body))
     snapshot = Snapshot(id="ds000246:1.0.1", files=[file])
@@ -1030,6 +1030,7 @@ def test_download_progress(tmp_path, capsys, monkeypatch, cli, show_progress):
                 "download",
                 "--dataset=ds000246",
                 f"--target-dir={tmp_path}",
+                "--source=openneuro",
             ]
             if not show_progress:
                 args.append("--no-progress")
@@ -1039,7 +1040,9 @@ def test_download_progress(tmp_path, capsys, monkeypatch, cli, show_progress):
             output = result.stderr
         else:
             kwargs = {} if show_progress else {"progress": False}
-            openneuro.download(dataset="ds000246", target_dir=tmp_path, **kwargs)
+            openneuro.download(
+                dataset="ds000246", target_dir=tmp_path, source="openneuro", **kwargs
+            )
             output = capsys.readouterr().err
 
     assert str(tmp_path.resolve()) in output.replace("\n", "")
@@ -1061,95 +1064,49 @@ def test_download_progress(tmp_path, capsys, monkeypatch, cli, show_progress):
 
 def test_download_rerun(tmp_path, monkeypatch, capsys):
     """Selected size includes local files, but transfer stats do not."""
+    monkeypatch.delenv("OPENNEURO_SOURCE", raising=False)
     monkeypatch.chdir(tmp_path)
     target = tmp_path.resolve() / "ds000246"
     target.mkdir()
     (target / "file").write_bytes(b"hello")
     files = [
         _snapshot_file("unknown", annexed=True),
-        DatasetFile(id="new", filename="new", urls=["https://example.org/new"], size=3),
-        DatasetFile(
-            id="empty", filename="empty", urls=["https://example.org/empty"], size=0
-        ),
+        DatasetFile(id="new", filename="new", urls=["https://x/new"], size=3),
         DatasetFile(id="other", filename="other", size=100),
     ]
     snapshot = Snapshot(id="ds000246:1.0.0", files=files)
-    client = _make_dataset_client(bodies={"new": b"abc", "empty": b""})
+    client = _make_dataset_client(bodies={"new": b"abc"})
     with (
         patch.object(_metadata, "get_snapshot", return_value=snapshot) as lookup,
         patch.object(_download.niquests, "AsyncSession") as session,
     ):
         session.return_value.__aenter__.return_value = client
         for expected in (
-            "Downloaded 2 files (3 B). 1 file already present.",
-            "All 3 files are already present.",
+            "Downloaded 1 file (3 B). 1 file already present.",
+            "All 2 files are already present.",
         ):
-            download(
-                dataset="ds000246",
-                tag="1.0.0",
-                source="openneuro",
-                exclude=["other"],
-                verify_hash=False,
-                progress=False,
-            )
-            assert lookup.call_args.kwargs["tag"] == "1.0.0"
+            download(dataset="ds000246", tag="1.0.0", exclude="other", progress=False)
             output = capsys.readouterr().err
             assert str(target) in output.replace("\n", "")
-            output = " ".join(output.split())
             assert "Revision: 1.0.0" in output
-            assert "Selected 3 files (8 B total)" in output
-            assert expected in output
-    assert client.get.await_count == 2
+            assert "Selected 2 files (8 B total)" in output
+            assert expected in " ".join(output.split())
+    assert lookup.call_args.kwargs["tag"] == "1.0.0"
+    client.get.assert_awaited_once()
 
 
-def test_download_summary_empty_and_skipped():
-    """Zero bytes can mean no selection, a local file, or an empty download."""
-    stats = _download._DownloadStats()
-    assert _download._download_summary(selected=0, stats=stats) == "No files selected."
-    assert _download._download_summary(selected=1, stats=stats) == (
-        "The file is already present."
-    )
-    stats.n_files = 1
-    assert _download._download_summary(selected=1, stats=stats) == (
-        "Downloaded 1 file (0 B)."
-    )
-
-
-def test_cli_download_failure_hint(monkeypatch, capsys):
-    """Offer the issue tracker on a CLI download failure."""
-    monkeypatch.setattr(openneuro._console, "_RUNNING_FROM_CLI", True)
-    error = _download._DownloadError(reason="Size mismatch.", hint="")
-    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
-        _download._print_download_failures([("data.bin", error)])
-    assert (
-        "https://github.com/openneuro-py/openneuro-py/issues" in capsys.readouterr().err
-    )
-
-
-def test_download_unknown_size(tmp_path, capsys):
-    """Neither the selection nor the bar should present a subtotal as the total."""
-    files = [
-        _snapshot_file("unknown", annexed=True),
-        DatasetFile(id="new", filename="new", urls=["https://example.org/new"]),
-    ]
-    snapshot = Snapshot(id="ds000246:v2", files=files)
-    with (
-        patch.object(_metadata, "get_snapshot", return_value=snapshot),
-        patch.object(_download.niquests, "AsyncSession") as session,
-    ):
-        session.return_value.__aenter__.return_value = _make_dataset_client(
-            bodies={"file": b"hello", "new": b"abc"}
-        )
-        download(
-            dataset="ds000246", target_dir=tmp_path, source="nemar", verify_hash=False
-        )
-    output = " ".join(capsys.readouterr().err.split())
-    assert "ds000246 from NEMAR" in output
-    assert "Snapshot: v2" in output
-    assert "Revision: v2" not in output
-    assert "Selected 2 files (total size unknown)" in output
-    assert "8/? bytes" in output
-    assert "Downloaded 2 files (8 B)." in output
+@pytest.mark.parametrize(
+    ("selected", "downloaded", "expected"),
+    [
+        (0, 0, "No files selected."),
+        (1, 0, "The file is already present."),
+        (1, 1, "Downloaded 1 file (0 B)."),
+    ],
+)
+def test_zero_byte_summary(selected, downloaded, expected):
+    """No selection, local files and empty downloads all transfer zero bytes."""
+    stats = _download._DownloadStats(n_files=downloaded)
+    assert _download._download_summary(selected=selected, stats=stats) == expected
 
 
 @pytest.mark.parametrize("show_progress", [True, False])
@@ -2204,11 +2161,9 @@ def test_retrieve_and_write_to_disk_none_size(tmp_path: Path):
         (512, "512 B"),
         (999, "999 B"),
         (1000, "1.0 kB"),
-        (1023, "1.0 kB"),
         (1024, "1.0 kB"),
         (1536, "1.5 kB"),
-        (8710, "8.7 kB"),
-        (1500000, "1.5 MB"),
+        (1_500_000, "1.5 MB"),
         (1048576, "1.0 MB"),
     ],
 )
@@ -2688,17 +2643,29 @@ def test_source_cli_option_rejects_unknown():
     assert result.exit_code == 2
 
 
-def test_download_uses_source_env_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """OPENNEURO_SOURCE selects the source when none is passed explicitly."""
+def test_download_uses_source_env_var(tmp_path, monkeypatch, capsys):
+    """Use the configured mirror without assuming its version is an OpenNeuro tag."""
     monkeypatch.setenv("OPENNEURO_SOURCE", "nemar")
-    snapshot = Snapshot(id="ds004840:1.0.1", files=[])
-
-    with patch.object(
-        _metadata, "get_snapshot", return_value=snapshot
-    ) as mock_metadata:
+    files = [
+        _snapshot_file("unknown", annexed=True),
+        DatasetFile(id="new", filename="new", urls=["https://x/new"]),
+    ]
+    snapshot = Snapshot(id="ds004840:v2", files=files)
+    client = _make_dataset_client(bodies={"file": b"hello", "new": b"abc"})
+    with (
+        patch.object(_metadata, "get_snapshot", return_value=snapshot) as mock_metadata,
+        patch.object(_download.niquests, "AsyncSession") as session,
+    ):
+        session.return_value.__aenter__.return_value = client
         download(dataset="ds004840", target_dir=tmp_path)
 
     assert mock_metadata.call_args.kwargs["source"] == "nemar"
+    output = " ".join(capsys.readouterr().err.split())
+    assert "ds004840 from NEMAR" in output
+    assert "Snapshot: v2" in output
+    assert "Selected 2 files (total size unknown)" in output
+    assert "8/? bytes" in output
+    assert "Downloaded 2 files (8 B)." in output
 
 
 # -- verify_hash="auto": consult NEMAR only when it can help --

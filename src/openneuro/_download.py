@@ -882,7 +882,7 @@ async def _download_files(
             )
         )
 
-    total_bytes = _total_size(fi.size for fi in file_infos)
+    total_bytes = _total_size(file_infos)
     # Cache both the redirecting origin and its destination even when
     # downloading one file at a time. pool_maxsize applies per origin.
     async with niquests.AsyncSession(
@@ -1120,13 +1120,13 @@ def _print_download_failures(failures: list[tuple[str, _DownloadError]]) -> None
     )
 
 
-def _total_size(sizes: Iterable[int | None]) -> int | None:
+def _total_size(files: Iterable[DatasetFile | _FileInfo]) -> int | None:
     """Return the total only if every file has a known size."""
     total = 0
-    for size in sizes:
-        if size is None:
+    for file in files:
+        if file.size is None:
             return None
-        total += size
+        total += file.size
     return total
 
 
@@ -1148,9 +1148,8 @@ def _download_summary(*, selected: int, stats: _DownloadStats) -> str:
             return "The file is already present."
         return f"All {selected} files are already present."
 
-    summary = (
-        f"Downloaded {_file_count(stats.n_files)} ({_format_size(stats.n_bytes)})."
-    )
+    size = _format_size(stats.n_bytes)
+    summary = f"Downloaded {_file_count(stats.n_files)} ({size})."
     already_present = selected - stats.n_files
     if already_present:
         summary += f" {_file_count(already_present)} already present."
@@ -1403,7 +1402,7 @@ def download(
             metadata_timeout=metadata_timeout,
         )
 
-    total = _total_size(file.size for file in files)
+    total = _total_size(files)
     size = "total size unknown" if total is None else f"{_format_size(total)} total"
     msg = f"Selected {_file_count(len(files))} ({size}). Downloading as needed."
     cprint(_unicode(msg, emoji="📥", end=""))
