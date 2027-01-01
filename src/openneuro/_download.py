@@ -1245,9 +1245,8 @@ def list_files(
 
     Returns
     -------
-    list of str
-        Dataset-relative file paths in snapshot order, including hidden files
-        and files without download URLs. Directory entries are omitted.
+    Dataset-relative file paths in snapshot order, including hidden files
+    and files without download URLs. Directory entries are omitted.
 
     """
     source = _validate_metadata_options(
