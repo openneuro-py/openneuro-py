@@ -40,6 +40,7 @@ from urllib.parse import urlsplit
 
 import aiofiles
 import niquests
+from niquests.cookies import RequestsCookieJar
 from rich import filesize
 from rich.markup import escape
 from rich.progress import (
@@ -54,7 +55,7 @@ from rich.progress import (
 )
 
 from openneuro import __version__, _metadata, _nemar, _planning, _verification
-from openneuro._config import DEFAULT_SOURCE, Source, get_source, init_config
+from openneuro._config import Source, get_source, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
 from openneuro._console import unicode_ok as unicode_ok
@@ -840,7 +841,7 @@ async def _download_files(
     stats: _DownloadStats,
     dataset_id: str,
     debug_hint: str,
-    source: Source = DEFAULT_SOURCE,
+    cookies: RequestsCookieJar | None = None,
     show_progress: bool = True,
 ) -> list[tuple[str, _DownloadError]]:
     """Download files concurrently, returning a list of per-file failures."""
@@ -897,8 +898,8 @@ async def _download_files(
         # Restricted datasets need the API token on the file requests too, not
         # just on the GraphQL query that hands out the URLs (gh-367).
         # The jar is domain-scoped, so pre-signed S3 URLs never see the token.
-        if source == "openneuro":
-            client.cookies.update(auth_cookies())
+        if cookies:
+            client.cookies.update(cookies)
         with _make_progress(enabled=show_progress) as progress:
             overall_task = progress.add_task("Overall", total=total_bytes)
             context = _DownloadContext(
@@ -1336,7 +1337,10 @@ def download(
     target_dir = target_dir.expanduser().resolve()
 
     retry_backoff = 0.5  # seconds
+    # Keep one identity across snapshot queries, retries, and file transfers.
+    cookies = auth_cookies() if source == "openneuro" else None
     metadata = _metadata.get_snapshot(
+        cookies=cookies,
         dataset_id=dataset,
         tag=tag,
         source=source,
@@ -1423,7 +1427,7 @@ def download(
         max_concurrent_downloads=max_concurrent_downloads,
         stats=stats,
         dataset_id=dataset,
-        source=source,
+        cookies=cookies,
         debug_hint=_metadata.debug_hint(dataset_id=dataset, tag=tag, source=source),
         show_progress=progress,
     )

@@ -143,10 +143,9 @@ def test_nemar_missing(download_args):
     assert "--source openneuro" in err
 
 
-def test_login_failure(tmp_path):
+def test_login_failure():
     """Report an unwritable configuration without leaking credentials."""
     with (
-        patch.object(_config, "CONFIG_PATH", tmp_path / "config.json"),
         patch("getpass.getpass", return_value="secret"),
         patch("os.replace", side_effect=PermissionError("Permission denied")),
     ):

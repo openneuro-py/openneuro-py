@@ -113,19 +113,17 @@ def load_config() -> dict[str, str]:
     return config
 
 
-def get_token() -> str:
+def get_token() -> str | None:
     """Prefer OPENNEURO_API_KEY over the token saved by interactive login.
 
     Returns
     -------
-    The API token if configured.
+    The API token, or None for anonymous access.
 
     Raises
     ------
     UserInputError
         When the environment key contains non-ASCII or non-printable characters.
-    ValueError
-        When no token has been configured yet.
 
     """
     if token := os.getenv("OPENNEURO_API_KEY", "").strip():
@@ -135,13 +133,8 @@ def get_token() -> str:
                 "OPENNEURO_API_KEY must contain only printable ASCII characters."
             )
         return token
-    if not CONFIG_PATH.exists():
-        raise ValueError(
-            'No configuration file found. Run "openneuro-py login" to create it.'
-        )
-    config = load_config()
-    if "apikey" not in config:
-        raise ValueError(
-            'No "apikey" in the configuration. Run "openneuro-py login" to set it.'
-        )
-    return config["apikey"]
+    try:
+        return load_config().get("apikey")
+    except (FileNotFoundError, ValueError):
+        # A missing or malformed login file has always allowed anonymous use.
+        return None

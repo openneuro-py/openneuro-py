@@ -22,7 +22,7 @@ from niquests.cookies import RequestsCookieJar
 
 from openneuro import __version__, _config
 from openneuro._console import _write_retry, cprint
-from openneuro._errors import UserError, UserInputError
+from openneuro._errors import UserError
 
 _T = TypeVar("_T")
 
@@ -52,7 +52,7 @@ allowed_retry_exceptions = (
 )
 
 
-def auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
+def auth_cookies() -> RequestsCookieJar:
     """Return the API-token cookie jar, or an empty jar when not logged in.
 
     The cookie is scoped to ``openneuro.org`` rather than left domain-less (as a
@@ -62,14 +62,8 @@ def auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
     are free to start redirecting elsewhere: the token must never ride along.
     """
     jar = RequestsCookieJar()
-    try:
-        token = _config.get_token()
-    except UserInputError:
-        raise
-    except ValueError:
-        return jar  # No login
-    jar.set("accessToken", token, domain=_OPENNEURO_HOST, path="/")
-    if announce:
+    if (token := _config.get_token()) is not None:
+        jar.set("accessToken", token, domain=_OPENNEURO_HOST, path="/")
         cprint("🍪 Using API token to log in")
     return jar
 
