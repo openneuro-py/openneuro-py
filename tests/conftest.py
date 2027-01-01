@@ -9,6 +9,14 @@ import openneuro._config
 import openneuro._console
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Limit tests without the network marker to loopback connections."""
+    loopback = pytest.mark.allow_hosts(["localhost", "127.0.0.0/8", "::1"])
+    for item in items:
+        if item.get_closest_marker("network") is None:
+            item.add_marker(loopback)
+
+
 @pytest.fixture(autouse=True)
 def restore_cli_flag() -> Iterator[None]:
     """Keep a test that runs the CLI in-process from leaking its mode."""
