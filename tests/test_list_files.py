@@ -66,11 +66,9 @@ def test_list_files_pinned(monkeypatch):
 def test_list_files_defaults(monkeypatch):
     """An explicit source overrides the environment without changing defaults."""
     monkeypatch.setenv("OPENNEURO_SOURCE", "nemar")
-    with patch.object(
-        _metadata, "get_snapshot", side_effect=RuntimeError("missing")
-    ) as lookup:
-        with pytest.raises(RuntimeError, match="missing"):
-            openneuro.list_files(dataset="ds000246", source="openneuro")
+    snapshot = Snapshot(id="ds000246:1.0.1", files=[])
+    with patch.object(_metadata, "get_snapshot", return_value=snapshot) as lookup:
+        openneuro.list_files(dataset="ds000246", source="openneuro")
     lookup.assert_called_once_with(
         dataset_id="ds000246",
         tag=None,
@@ -78,6 +76,13 @@ def test_list_files_defaults(monkeypatch):
         max_retries=5,
         metadata_timeout=15.0,
     )
+
+
+def test_list_files_metadata_error():
+    """Propagate metadata failures instead of returning an empty listing."""
+    with patch.object(_metadata, "get_snapshot", side_effect=RuntimeError("missing")):
+        with pytest.raises(RuntimeError, match="missing"):
+            openneuro.list_files(dataset="ds000246", source="openneuro")
 
 
 @pytest.mark.parametrize(

@@ -163,12 +163,12 @@ notebooks. This doesn't change logging.
 paths. Pin the same revision in both calls so you download from the snapshot
 you inspected.
 
-`include` expects glob patterns, not literal paths. Use `glob.escape()` so
-characters like `[` in `photo[1].jpg` match literally, and prefix each pattern
-with `/` to match from the dataset root:
+`include` expects glob patterns, not literal paths. Use `wcmatch.glob.escape()`
+to match brackets and backslashes literally, and prefix each pattern with
+`/` to match from the dataset root:
 
 ```python
-import glob
+from wcmatch import glob
 
 import openneuro as on
 
