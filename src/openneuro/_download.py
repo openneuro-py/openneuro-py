@@ -1109,6 +1109,11 @@ def _print_download_failures(failures: list[tuple[str, _DownloadError]]) -> None
         "Re-run this command to retry; already-downloaded files will be skipped."
     )
     cprint("\n".join(lines), level=logging.WARNING)
+    cprint(
+        "If the problem persists, please report it at\n"
+        "https://github.com/openneuro-py/openneuro-py/issues",
+        cli_only=True,
+    )
     raise RuntimeError(
         f"Failed to download {n} {noun}. "
         "Re-run this command to retry; already-downloaded files will be skipped."
@@ -1132,6 +1137,24 @@ def _file_count(count: int) -> str:
 def _format_size(num_bytes: int) -> str:
     """Use Rich's decimal units, keeping the compact B suffix for bytes."""
     return f"{num_bytes} B" if num_bytes < 1000 else filesize.decimal(num_bytes)
+
+
+def _download_summary(*, selected: int, stats: _DownloadStats) -> str:
+    """Summarize a successful download, including files skipped locally."""
+    if not selected:
+        return "No files selected."
+    if not stats.n_files:
+        if selected == 1:
+            return "The file is already present."
+        return f"All {selected} files are already present."
+
+    summary = (
+        f"Downloaded {_file_count(stats.n_files)} ({_format_size(stats.n_bytes)})."
+    )
+    already_present = selected - stats.n_files
+    if already_present:
+        summary += f" {_file_count(already_present)} already present."
+    return summary
 
 
 def _run_coroutine_blocking(coroutine: Coroutine[Any, Any, _T]) -> _T:
@@ -1297,21 +1320,10 @@ def download(
         raise ValueError("metadata_timeout must be positive and finite.")
     source = get_source(source)
 
-    msg_problems = "problems 🤯" if unicode_ok else "problems"
-    msg_bugs = "bugs 🪲" if unicode_ok else "bugs"
-    msg_hello = "👋 Hello!" if unicode_ok else "Hello!"
-    msg_great_to_see_you = "Great to see you!"
-    if unicode_ok:
-        msg_great_to_see_you += " 🤗"
-    msg_please = "👉 Please" if unicode_ok else "   Please"
-
-    msg = (
-        f"\n{msg_hello} This is openneuro-py {__version__}. "
-        f"{msg_great_to_see_you}\n\n"
-        f"   {msg_please} report {msg_problems} and {msg_bugs} at\n"
-        f"      https://github.com/openneuro-py/openneuro-py/issues\n"
+    greeting = _unicode(
+        f"Hello! This is openneuro-py {__version__}.", emoji="👋", end=""
     )
-    cprint(msg, cli_only=True)
+    cprint(f"\n{greeting}\n", cli_only=True)
     provider = "NEMAR" if source == "nemar" else "OpenNeuro"
     cprint(_unicode(f"Fetching metadata for {dataset} from {provider}", emoji="🌍"))
 
@@ -1423,11 +1435,6 @@ def download(
     if failures:
         _print_download_failures(failures)
 
-    already_present = len(files) - stats.n_files
-    summary = (
-        f"Downloaded {_file_count(stats.n_files)} ({_format_size(stats.n_bytes)})."
-    )
-    if already_present:
-        summary += f" {_file_count(already_present)} already present."
+    summary = _download_summary(selected=len(files), stats=stats)
     cprint(_unicode(summary + "\n", emoji="✅", end=""))
     cprint(_unicode("Please enjoy your brains.\n", emoji="🧠", end=""), cli_only=True)

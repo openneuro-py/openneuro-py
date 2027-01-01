@@ -1044,6 +1044,9 @@ def test_download_progress(tmp_path, capsys, monkeypatch, cli, show_progress):
 
     assert str(tmp_path.resolve()) in output.replace("\n", "")
     output = " ".join(output.split())
+    assert (f"Hello! This is openneuro-py {openneuro.__version__}." in output) is cli
+    assert ("Please enjoy your brains." in output) is cli
+    assert "github.com/openneuro-py/openneuro-py/issues" not in output
     assert ("Overall" in output) is show_progress
     assert "ds000246 from OpenNeuro" in output
     assert "Revision: 1.0.1" in output
@@ -1079,7 +1082,7 @@ def test_download_rerun(tmp_path, monkeypatch, capsys):
         session.return_value.__aenter__.return_value = client
         for expected in (
             "Downloaded 2 files (3 B). 1 file already present.",
-            "Downloaded 0 files (0 B). 3 files already present.",
+            "All 3 files are already present.",
         ):
             download(
                 dataset="ds000246",
@@ -1097,6 +1100,30 @@ def test_download_rerun(tmp_path, monkeypatch, capsys):
             assert "Selected 3 files (8 B total)" in output
             assert expected in output
     assert client.get.await_count == 2
+
+
+def test_download_summary_empty_and_skipped():
+    """Zero bytes can mean no selection, a local file, or an empty download."""
+    stats = _download._DownloadStats()
+    assert _download._download_summary(selected=0, stats=stats) == "No files selected."
+    assert _download._download_summary(selected=1, stats=stats) == (
+        "The file is already present."
+    )
+    stats.n_files = 1
+    assert _download._download_summary(selected=1, stats=stats) == (
+        "Downloaded 1 file (0 B)."
+    )
+
+
+def test_cli_download_failure_hint(monkeypatch, capsys):
+    """Offer the issue tracker on a CLI download failure."""
+    monkeypatch.setattr(openneuro._console, "_RUNNING_FROM_CLI", True)
+    error = _download._DownloadError(reason="Size mismatch.", hint="")
+    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
+        _download._print_download_failures([("data.bin", error)])
+    assert (
+        "https://github.com/openneuro-py/openneuro-py/issues" in capsys.readouterr().err
+    )
 
 
 def test_download_unknown_size(tmp_path, capsys):
