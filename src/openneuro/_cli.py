@@ -5,10 +5,47 @@ import typer
 import openneuro
 import openneuro._console
 from openneuro._config import Source
-from openneuro._download import _is_valid_metadata_timeout, download, login
+from openneuro._download import _is_valid_metadata_timeout, download, list_files, login
 from openneuro._errors import UserError, UserInputError
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
+
+
+_DatasetOption = Annotated[
+    str, typer.Option(help="The OpenNeuro dataset identifier.", show_default=False)
+]
+_TagOption = Annotated[
+    str | None,
+    typer.Option(help="The tag (version) of the dataset.", show_default=False),
+]
+_MaxRetriesOption = Annotated[
+    int,
+    typer.Option(
+        min=0,
+        help=(
+            "How many times to retry a request that failed transiently "
+            "(timeouts, connection errors, server errors, rate limiting) "
+            "before giving up."
+        ),
+    ),
+]
+_MetadataTimeoutOption = Annotated[
+    float,
+    typer.Option(
+        help="Timeout in seconds for metadata queries.",
+    ),
+]
+_SourceOption = Annotated[
+    Source | None,
+    typer.Option(
+        help="Where to fetch the data from: OpenNeuro itself, or the NEMAR "
+        "mirror (https://nemar.org), which carries the EEG, MEG, and iEEG "
+        "datasets published on OpenNeuro. --tag always refers to an "
+        "OpenNeuro revision either way. Defaults to the OPENNEURO_SOURCE "
+        "environment variable, or 'openneuro'.",
+        show_default=False,
+    ),
+]
 
 
 def _fail(message: str) -> Never:
@@ -17,15 +54,17 @@ def _fail(message: str) -> Never:
     raise typer.Exit(code=1) from None
 
 
+def _check_metadata_timeout(metadata_timeout: float) -> None:
+    if not _is_valid_metadata_timeout(metadata_timeout):
+        raise typer.BadParameter(
+            "Must be positive and finite.", param_hint="--metadata-timeout"
+        )
+
+
 @app.command(name="download")
 def download_cli(
-    dataset: Annotated[
-        str, typer.Option(help="The OpenNeuro dataset identifier.", show_default=False)
-    ],
-    tag: Annotated[
-        str | None,
-        typer.Option(help="The tag (version) of the dataset.", show_default=False),
-    ] = None,
+    dataset: _DatasetOption,
+    tag: _TagOption = None,
     target_dir: Annotated[
         str | None,
         typer.Option(help="The directory to download to.", show_default=False),
@@ -68,17 +107,7 @@ def download_cli(
         bool,
         typer.Option(help="Whether to check the size of each downloaded file."),
     ] = True,
-    max_retries: Annotated[
-        int,
-        typer.Option(
-            min=0,
-            help=(
-                "How many times to retry a request that failed transiently "
-                "(timeouts, connection errors, server errors, rate limiting) "
-                "before giving up."
-            ),
-        ),
-    ] = 5,
+    max_retries: _MaxRetriesOption = 5,
     max_concurrent_downloads: Annotated[
         int,
         typer.Option(
@@ -86,23 +115,8 @@ def download_cli(
             help="The maximum number of downloads to run in parallel.",
         ),
     ] = 5,
-    metadata_timeout: Annotated[
-        float,
-        typer.Option(
-            help="Timeout in seconds for metadata queries.",
-        ),
-    ] = 15.0,
-    source: Annotated[
-        Source | None,
-        typer.Option(
-            help="Where to fetch the data from: OpenNeuro itself, or the NEMAR "
-            "mirror (https://nemar.org), which carries the EEG, MEG, and iEEG "
-            "datasets published on OpenNeuro. --tag always refers to an "
-            "OpenNeuro revision either way. Defaults to the OPENNEURO_SOURCE "
-            "environment variable, or 'openneuro'.",
-            show_default=False,
-        ),
-    ] = None,
+    metadata_timeout: _MetadataTimeoutOption = 15.0,
+    source: _SourceOption = None,
     no_progress: Annotated[
         bool,
         typer.Option(
@@ -112,10 +126,7 @@ def download_cli(
     ] = False,
 ) -> None:
     """Download datasets from OpenNeuro."""
-    if not _is_valid_metadata_timeout(metadata_timeout):
-        raise typer.BadParameter(
-            "Must be positive and finite.", param_hint="--metadata-timeout"
-        )
+    _check_metadata_timeout(metadata_timeout)
     if nemar_checksums and not verify_hash:
         raise typer.BadParameter(
             "--nemar-checksums cannot be combined with --no-verify-hash: the "
@@ -157,6 +168,33 @@ def download_cli(
         PermissionError,
     ) as exc:
         _fail(str(exc) or type(exc).__name__)
+
+
+@app.command(name="list-files")
+def list_files_cli(
+    dataset: _DatasetOption,
+    tag: _TagOption = None,
+    source: _SourceOption = None,
+    max_retries: _MaxRetriesOption = 5,
+    metadata_timeout: _MetadataTimeoutOption = 15.0,
+) -> None:
+    """List dataset-relative file paths without downloading files."""
+    _check_metadata_timeout(metadata_timeout)
+    try:
+        paths = list_files(
+            dataset=dataset,
+            tag=tag,
+            source=source,
+            max_retries=max_retries,
+            metadata_timeout=metadata_timeout,
+        )
+    except UserError as exc:
+        _fail(exc.cli_message)
+    except UserInputError as exc:
+        _fail(str(exc))
+
+    for path in paths:
+        typer.echo(path)
 
 
 @app.command(name="login")
