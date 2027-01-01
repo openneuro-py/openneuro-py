@@ -46,7 +46,7 @@ uvx openneuro-py download --dataset=ds000246 --tag=1.0.1
 Use a separate directory for each revision. If `openneuro-py` detects a
 different revision in the target directory, it stops rather than mixing them.
 
-To list that revision's paths, one per line, without downloading the files:
+To see which files are in that revision without downloading them:
 
 ```shell
 uvx openneuro-py list-files --dataset=ds000246 --tag=1.0.1
