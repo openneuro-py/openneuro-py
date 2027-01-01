@@ -2,7 +2,7 @@
 
 
 class UserError(RuntimeError):
-    """Use a separate CLI message for sensitive or already printed details."""
+    """Override sensitive details with a CLI message; use "" if already reported."""
 
     def __init__(self, message: str, *, cli_message: str | None = None) -> None:
         super().__init__(message)

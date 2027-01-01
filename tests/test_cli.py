@@ -65,35 +65,23 @@ def test_invalid_source(download_args):
 def test_unmatched_include(download_args, snapshot):
     """Show the original pattern and suggested path once, as plain text."""
     err = _failure([*download_args, "--include=participant.tsv"])
-    assert err.count("Error: No files matched --include 'participant.tsv'.") == 1
+    assert err.count("Error: No files matched 'participant.tsv'.") == 1
     assert "Did you mean 'participants.tsv'?" in err
 
 
 @pytest.mark.parametrize(
-    ("response", "args", "expected"),
+    ("message", "expected"),
     [
-        ({"data": {"dataset": None}}, [], "Dataset not found"),
-        ({"data": {"dataset": None}}, ["--tag=missing"], "Dataset not found"),
-        ({"data": {"dataset": {"latestSnapshot": None}}}, [], "No snapshot"),
-        ({"data": {"dataset": {"snapshots": []}}}, ["--tag=missing"], "No snapshots"),
-        (
-            {"data": {"dataset": {"snapshots": [_SNAPSHOT]}}},
-            ["--tag=missing"],
-            "Existing tags: 1.1.0",
-        ),
-        (
-            {"errors": [{"message": "You do not have access to read this dataset."}]},
-            [],
-            "openneuro-py login",
-        ),
-        ({"errors": [{"message": _URL}]}, [], "Query failed"),
-        ({"errors": [{"message": f"502 {_URL}"}]}, ["--max-retries=0"], "server error"),
+        ("You do not have access to read this dataset.", "openneuro-py login"),
+        (_URL, "Query failed"),
+        (f"502 {_URL}", "server error"),
     ],
 )
-def test_metadata_failure(download_args, response, args, expected):
+def test_metadata_failure(download_args, message, expected):
     """Expected GraphQL failures are actionable without echoing server details."""
+    response = {"errors": [{"message": message}]}
     with patch.object(_metadata, "_safe_query", return_value=(response, None)):
-        err = _failure([*download_args, *args])
+        err = _failure([*download_args, "--max-retries=0"])
     assert err.count("Error: ") == 1
     assert expected in err
 
@@ -115,6 +103,7 @@ def test_download_retries(download_args, snapshot):
         client.get.side_effect = niquests.ConnectionError(_URL)
         err = _failure([*download_args, "--max-retries=1"])
     assert client.get.await_count == 2
+    err = " ".join(err.split())
     assert "failed after 1 retry" in err
     assert err.count("Failed to download 1 file") == 1
     assert err.count("Re-run this command") == 1

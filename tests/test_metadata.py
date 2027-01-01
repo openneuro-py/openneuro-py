@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from openneuro import _http, _metadata, _nemar
+from openneuro._errors import UserError
 from openneuro._models import DatasetFile
 
 _MD5 = hashlib.md5(b"hello").hexdigest()
@@ -249,7 +250,7 @@ def test_unknown_tag():
         patch.object(
             _metadata, "_safe_query", return_value=({"data": data}, None)
         ) as query,
-        pytest.raises(RuntimeError, match="does not exist.*Existing tags: 1.1.0"),
+        pytest.raises(UserError, match="does not exist.*Existing tags: 1.1.0"),
     ):
         _metadata.get_snapshot(dataset_id="ds000117", tag="missing", max_retries=0)
     query.assert_called_once()
@@ -276,18 +277,19 @@ def test_snapshot_retry_and_validation():
 
 
 @pytest.mark.parametrize(
-    ("token", "message"),
+    ("dataset", "tag", "message"),
     [
-        (ValueError("missing"), "not configured properly"),
-        ("secret", "API token is wrong"),
+        (None, None, "Dataset not found"),
+        (None, "missing", "Dataset not found"),
+        ({"latestSnapshot": None}, None, "No snapshot"),
+        ({"snapshots": []}, "missing", "No snapshots"),
     ],
 )
-def test_restricted_snapshot(token, message):
-    """Distinguish a missing token from access denied despite logging in."""
-    denied = {"errors": [{"message": "You do not have access to read this dataset."}]}
+def test_missing_snapshot(dataset, tag, message):
+    """Report a missing dataset or snapshot for both latest and pinned queries."""
+    response = {"data": {"dataset": dataset}}
     with (
-        patch("openneuro._config.get_token", side_effect=[token]),
-        patch.object(_metadata, "_safe_query", return_value=(denied, None)),
-        pytest.raises(RuntimeError, match=message),
+        patch.object(_metadata, "_safe_query", return_value=(response, None)),
+        pytest.raises(UserError, match=message),
     ):
-        _metadata.get_snapshot(dataset_id="ds000117", max_retries=0)
+        _metadata.get_snapshot(dataset_id="ds000117", tag=tag, max_retries=0)

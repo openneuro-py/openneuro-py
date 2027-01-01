@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from openneuro import _config, _nemar
+from openneuro import _nemar
 from openneuro._config import Source
 from openneuro._errors import UserError
 from openneuro._http import (
@@ -22,6 +22,7 @@ from openneuro._http import (
 from openneuro._models import Checksum, DatasetFile, Snapshot
 
 gql_url = f"{OPENNEURO_URL_PREFIX}graphql"
+_ACCESS_HINT = "Check your permissions or run 'openneuro-py login' to set your API key."
 
 dataset_query_template = string.Template(
     """
@@ -142,8 +143,7 @@ def _safe_query(
 
     if response.status_code in (401, 403):
         raise UserError(
-            f"OpenNeuro denied access (HTTP {response.status_code}). "
-            "Check your permissions and run 'openneuro-py login' to set your API key."
+            f"OpenNeuro denied access (HTTP {response.status_code}). {_ACCESS_HINT}"
         )
     try:
         response_json = response.json()
@@ -333,17 +333,7 @@ def _retry_request(
     if "errors" in response_json:
         error_message = response_json["errors"][0]["message"]
         if error_message == "You do not have access to read this dataset.":
-            try:
-                _config.get_token()
-            except ValueError:
-                raise UserError(
-                    f"Access denied when {what}. Your API token is not configured "
-                    "properly. Run 'openneuro-py login' to set it."
-                )
-            raise UserError(
-                f"Access denied when {what}. Check your permissions. "
-                "If your API token is wrong, run 'openneuro-py login' to update it."
-            )
+            raise UserError(f"OpenNeuro denied access when {what}. {_ACCESS_HINT}")
         raise UserError(
             f'Query failed when {what}: "{error_message}"',
             cli_message=f"Query failed when {what}. Check the dataset ID and access.",
