@@ -14,4 +14,5 @@ except metadata.PackageNotFoundError:
     __version__ = "0.0.0"
 
 from openneuro._download import download as download
+from openneuro._download import list_files as list_files
 from openneuro._download import login as login
