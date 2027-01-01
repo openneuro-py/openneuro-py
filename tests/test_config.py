@@ -40,7 +40,7 @@ def test_config(tmp_path: Path):
     """Only login creates the missing configuration directories and file."""
     path = tmp_path / "nested" / "openneuro-py" / "config.json"
     with mock.patch.object(openneuro._config, "CONFIG_PATH", path):
-        with pytest.raises(ValueError, match="openneuro login"):
+        with pytest.raises(ValueError, match="openneuro-py login"):
             get_token()
         assert not path.parent.exists()
 

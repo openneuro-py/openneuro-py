@@ -9,6 +9,7 @@ from typing import Literal, TypedDict, get_args
 import platformdirs
 
 from openneuro._console import cprint
+from openneuro._errors import UserInputError
 
 CONFIG_DIR = Path(
     platformdirs.user_config_dir(appname="openneuro-py", appauthor=False, roaming=True)
@@ -57,7 +58,7 @@ def get_source(source: Source | None = None) -> Source:
     for known in SOURCES:
         if candidate == known:
             return known
-    raise ValueError(
+    raise UserInputError(
         f"{origin} must be one of {', '.join(SOURCES)}, but got: {candidate!r}"
     )
 
@@ -127,14 +128,11 @@ def get_token() -> str:
     """
     if not CONFIG_PATH.exists():
         raise ValueError(
-            "Could not read API token as no openneuro-py configuration "
-            'file exists. Run "openneuro login" to generate it.'
+            'No configuration file found. Run "openneuro-py login" to create it.'
         )
     config = load_config()
     if "apikey" not in config:
         raise ValueError(
-            "An openneuro-py configuration file was found, but did not "
-            'contain an "apikey" entry. Run "openneuro login" to '
-            "add such an entry."
+            'No "apikey" in the configuration. Run "openneuro-py login" to set it.'
         )
     return config["apikey"]

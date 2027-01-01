@@ -16,6 +16,7 @@ import niquests
 import pytest
 from niquests.cookies import RequestsCookieJar, get_cookie_header
 from rich.progress import Progress, TaskID
+from rich.text import Text
 
 import openneuro
 import openneuro._config
@@ -651,6 +652,126 @@ def test_concurrent_files_resume_independently(tmp_path: Path):
         assert (tmp_path / name).read_bytes() == body
 
 
+@pytest.mark.parametrize("cli", [False, True], ids=["library", "cli"])
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        ("status", "HTTP 403"),
+        ("stream", "ChunkedEncodingError"),
+        ("unexpected", "HTTPError: HTTP 401"),
+        ("body", "JSON error response"),
+        ("range", "Invalid Content-Range"),
+    ],
+)
+def test_signed_url_diagnostics(
+    tmp_path, monkeypatch, capsys, caplog, cli, failure, reason
+):
+    """Only requests, never diagnostics, may contain the signed URL."""
+    monkeypatch.setattr(openneuro._console, "_RUNNING_FROM_CLI", cli)
+    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_download, "auth_cookies", RequestsCookieJar)
+    url = (
+        "https://fakeuser:fakepass@storage.invalid/privatekey"
+        "?X-Amz-Signature=fakesig&token=faketoken#fakefragment"
+    )
+    name = "sub-01/data.bin"
+    file = DatasetFile(filename=name, urls=[url], size=1000, id=name)
+    client = _make_dataset_client(bodies={})
+    if failure == "status":
+        client.get.return_value = _mock_response(status=403)
+    elif failure == "stream":
+        client.get.return_value = _mock_response(
+            niquests.exceptions.ChunkedEncodingError(f"Reading {url} failed")
+        )
+    elif failure == "unexpected":
+        client.get.side_effect = niquests.HTTPError(
+            f"Unauthorized for {url}", response=_mock_response(status=401)
+        )
+    elif failure == "body":
+        client.get.return_value = _mock_response(json.dumps({"error": url}).encode())
+    else:
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_bytes(b"partial")
+        client.get.return_value = _mock_response(status=206, content_range=url)
+
+    failures, _ = _run_download_files(tmp_path, client, [file])
+    assert client.get.await_count
+    assert all(call.args == (url,) for call in client.get.await_args_list)
+    immediate = capsys.readouterr().err
+    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
+        _download._print_download_failures(failures)
+    summary = capsys.readouterr().err
+    assert ("https://github.com/openneuro-py/openneuro-py/issues" in summary) is cli
+    for output in (immediate, summary, caplog.text):
+        assert "fake" not in output
+        assert "privatekey" not in output
+    assert name in summary and reason in summary and "storage.invalid" in summary
+    if failure != "unexpected":
+        assert name in immediate and reason in immediate
+    if failure in ("stream", "body", "range"):
+        assert "Retrying" in immediate
+    if not cli:
+        assert reason in caplog.text and name in caplog.text
+
+
+@pytest.mark.parametrize(
+    "chunk, reason",
+    [
+        (b'{"error":"busy"}', "Server busy"),
+        (b'{"error":"Permission denied"}', "Permission denied"),
+        (
+            niquests.exceptions.ChunkedEncodingError("Response ended prematurely"),
+            "Response ended prematurely",
+        ),
+        (
+            b'{"error":"Permission denied: https://storage.invalid/?token=fake"}',
+            "JSON error response",
+        ),
+        (
+            niquests.exceptions.ChunkedEncodingError(
+                "Response ended prematurely at https://storage.invalid/?token=fake"
+            ),
+            "Response ended prematurely",
+        ),
+    ],
+)
+def test_unsigned_url_diagnostics(tmp_path, monkeypatch, capsys, caplog, chunk, reason):
+    """Keep useful categories, but an unsigned URL may redirect to a signed one."""
+    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_download, "auth_cookies", RequestsCookieJar)
+    url = "https://openneuro.org/crn/data.bin"
+    file = DatasetFile(filename="data.bin", urls=[url], size=1000, id="data")
+    client = _make_dataset_client(bodies={})
+    client.get.return_value = _mock_response(chunk)
+
+    failures, _ = _run_download_files(tmp_path, client, [file])
+    assert reason in failures[0][1].reason
+    assert any(reason in msg and "Retrying" in msg for msg in caplog.messages)
+    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
+        _download._print_download_failures(failures)
+    for output in (capsys.readouterr().err, caplog.text):
+        assert reason in output
+        assert "storage.invalid" not in output and "fake" not in output
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://[broken/file?token=fake",
+        "https://fakeuser:fake/pass@storage.invalid/privatekey",
+    ],
+)
+def test_malformed_download_url(capsys, url):
+    """A malformed host must neither hide the original error nor leak the URL."""
+    error = _download._DownloadError(reason="ValueError", hint="", url=url)
+    with pytest.raises(RuntimeError, match="Failed to download 1 file"):
+        _download._print_download_failures([("data.bin", error)])
+    summary = capsys.readouterr().err
+    assert "data.bin" in summary and "ValueError" in summary
+    assert "Host:" not in summary
+    assert "broken" not in summary and "fake" not in summary
+
+
 def test_unexpected_exception_keeps_its_type(tmp_path: Path):
     """A non-_DownloadError escaping a task is reported with its type.
 
@@ -886,6 +1007,129 @@ def test_interrupted_json_error_matches_size(tmp_path, existing, max_retries):
         assert stats.n_bytes == progress.tasks[0].completed == 0
 
 
+@pytest.mark.parametrize("cli", [False, True])
+@pytest.mark.parametrize("show_progress", [True, False])
+def test_download_progress(tmp_path, capsys, cli, show_progress):
+    """Only the bars disappear when progress is disabled via Python or the CLI."""
+    from typer.testing import CliRunner
+
+    from openneuro._cli import app
+
+    body = b"x" * 8710
+    file = _snapshot_file("unknown", annexed=True, size=len(body))
+    snapshot = Snapshot(id="ds000246:1.0.1", files=[file])
+    with (
+        patch.object(_metadata, "get_snapshot", return_value=snapshot),
+        patch.object(_download.niquests, "AsyncSession") as session,
+    ):
+        session.return_value.__aenter__.return_value = _make_dataset_client(
+            bodies={"file": body}
+        )
+        if cli:
+            args = [
+                "download",
+                "--dataset=ds000246",
+                f"--target-dir={tmp_path}",
+                "--source=openneuro",
+            ]
+            if not show_progress:
+                args.append("--no-progress")
+            result = CliRunner().invoke(app, args)
+            assert result.exit_code == 0, result.output
+            assert not result.stdout
+            output = result.stderr
+        else:
+            kwargs = {} if show_progress else {"progress": False}
+            openneuro.download(
+                dataset="ds000246", target_dir=tmp_path, source="openneuro", **kwargs
+            )
+            output = capsys.readouterr().err
+
+    assert str(tmp_path.resolve()) in output.replace("\n", "")
+    output = " ".join(output.split())
+    assert (f"Hello! This is openneuro-py {openneuro.__version__}." in output) is cli
+    assert ("Please enjoy your brains." in output) is cli
+    assert "github.com/openneuro-py/openneuro-py/issues" not in output
+    assert ("Overall" in output) is show_progress
+    assert "ds000246 from OpenNeuro" in output
+    assert "Revision: 1.0.1" in output
+    assert "Selected 1 file (8.7 kB total)" in output
+    if show_progress:
+        assert "8.7/8.7 kB" in output
+    assert "No usable checksum" in output
+    assert "Downloaded 1 file (8.7 kB)." in output
+    assert "already present" not in output
+    assert (tmp_path / "file").read_bytes() == body
+
+
+def test_download_rerun(tmp_path, monkeypatch, capsys):
+    """Selected size includes local files, but transfer stats do not."""
+    monkeypatch.delenv("OPENNEURO_SOURCE", raising=False)
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path.resolve() / "ds000246"
+    target.mkdir()
+    (target / "file").write_bytes(b"hello")
+    files = [
+        _snapshot_file("unknown", annexed=True),
+        DatasetFile(id="new", filename="new", urls=["https://x/new"], size=3),
+        DatasetFile(id="other", filename="other", size=100),
+    ]
+    snapshot = Snapshot(id="ds000246:1.0.0", files=files)
+    client = _make_dataset_client(bodies={"new": b"abc"})
+    with (
+        patch.object(_metadata, "get_snapshot", return_value=snapshot) as lookup,
+        patch.object(_download.niquests, "AsyncSession") as session,
+    ):
+        session.return_value.__aenter__.return_value = client
+        for expected in (
+            "Downloaded 1 file (3 B). 1 file already present.",
+            "All 2 files are already present.",
+        ):
+            download(dataset="ds000246", tag="1.0.0", exclude="other", progress=False)
+            output = capsys.readouterr().err
+            assert str(target) in output.replace("\n", "")
+            assert "Revision: 1.0.0" in output
+            assert "Selected 2 files (8 B total)" in output
+            assert expected in " ".join(output.split())
+    assert lookup.call_args.kwargs["tag"] == "1.0.0"
+    client.get.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("selected", "downloaded", "expected"),
+    [
+        (0, 0, "No files selected."),
+        (1, 0, "The file is already present."),
+        (1, 1, "Downloaded 1 file (0 B)."),
+    ],
+)
+def test_zero_byte_summary(selected, downloaded, expected):
+    """No selection, local files and empty downloads all transfer zero bytes."""
+    stats = _download._DownloadStats(n_files=downloaded)
+    assert _download._download_summary(selected=selected, stats=stats) == expected
+
+
+@pytest.mark.parametrize("show_progress", [True, False])
+def test_notebook_progress(tmp_path, show_progress):
+    """Don't schedule a notebook refresher for a hidden display."""
+    client = _make_dataset_client(bodies={"file": b"hello"})
+    with (
+        patch.object(_download.console, "is_jupyter", True),
+        patch("rich.live.Live.start") as start,
+        patch.object(_download, "_refresh_progress") as refresh,
+    ):
+        failures, stats = _run_download_files(
+            tmp_path,
+            client,
+            [_snapshot_file("unknown", annexed=True)],
+            show_progress=show_progress,
+        )
+    assert not failures
+    assert stats.n_bytes == 5
+    assert start.called is show_progress
+    assert refresh.called is show_progress
+
+
 def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
     """Discarding a bad file on retry must uncount the bytes it contributed.
 
@@ -906,7 +1150,7 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
 
     client = _make_dataset_client(bodies={name: b"x" * 100})
     with patch.object(
-        _download, "_make_progress", lambda: _RecordingProgress(disable=True)
+        _download, "_make_progress", return_value=_RecordingProgress(disable=True)
     ):
         failures, _ = _run_download_files(
             tmp_path,
@@ -927,7 +1171,8 @@ def test_overall_progress_not_double_counted_on_retry(tmp_path: Path):
     assert not (tmp_path / name).exists()
 
 
-def test_partial_download_failure(tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("progress", [True, False])
+def test_partial_download_failure(tmp_path: Path, capsys, progress: bool) -> None:
     """A single file failure must not abort other downloads."""
     metadata = Snapshot.model_validate(load_json("mock_metadata_ds000117.json"))
     fail_filename = "participants.tsv"
@@ -946,11 +1191,17 @@ def test_partial_download_failure(tmp_path: Path, capsys) -> None:
         patch.object(_download, "_download_file", side_effect=patched_download_file),
     ):
         with pytest.raises(RuntimeError, match="Failed to download 1 file"):
-            download(dataset="ds000117", source="openneuro", target_dir=tmp_path)
+            download(
+                dataset="ds000117",
+                source="openneuro",
+                target_dir=tmp_path,
+                progress=progress,
+            )
 
     assert fail_filename in attempted
     assert len(attempted) > 1
     err = " ".join(capsys.readouterr().err.split())
+    assert "Downloaded " not in err
     assert _metadata.gql_url in err
     assert 'snapshot(datasetId: "ds000117"' in err
     assert 'tag: "1.1.0"' in err
@@ -1166,6 +1417,35 @@ def test_max_concurrent_downloads_cli_validation():
         ["download", "--dataset=ds000117", "--max-concurrent-downloads=0"],
     )
     assert result.exit_code == 2
+
+
+@pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), float("-inf")])
+def test_invalid_metadata_timeout(timeout, tmp_path):
+    """Reject invalid timeouts before requesting metadata."""
+    with patch.object(_metadata, "get_snapshot") as metadata:
+        with pytest.raises(
+            ValueError, match="metadata_timeout must be positive and finite"
+        ):
+            download(dataset="ds000117", target_dir=tmp_path, metadata_timeout=timeout)
+    metadata.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", ["0", "-1", "nan", "inf", "-inf"])
+def test_invalid_metadata_timeout_cli(timeout):
+    """Report a parameter error before starting the download."""
+    from typer.testing import CliRunner
+
+    from openneuro._cli import app
+
+    with patch("openneuro._cli.download") as mock_download:
+        result = CliRunner().invoke(
+            app, ["download", "--dataset=ds000117", f"--metadata-timeout={timeout}"]
+        )
+    assert result.exit_code == 2
+    output = Text.from_ansi(result.output).plain
+    assert "--metadata-timeout" in output
+    assert "positive and finite" in output
+    mock_download.assert_not_called()
 
 
 def test_multiple_include_options_cli():
@@ -1663,27 +1943,123 @@ def test_rejected_restart_keeps_snapshot_checksum(tmp_path):
     assert not (tmp_path / "file").exists()
 
 
-@pytest.mark.parametrize("restart", [False, True])
-def test_json_file_without_size_verification(tmp_path: Path, restart: bool):
-    """The same checksummed file must work for both fresh and restarted GETs."""
-    body = b'{"error": 0.0123}'
-    target = tmp_path / "test.json"
-    if restart:
+@pytest.mark.parametrize("verify_size", [True, False])
+@pytest.mark.parametrize("transfer", ["fresh", "resume", "restart", "replace"])
+def test_verified_json_file(tmp_path: Path, transfer: str, verify_size: bool):
+    """A matching whole-file checksum takes precedence over the JSON heuristic."""
+    body = b'{"error": 0.1}'
+    target = tmp_path / "metrics.json"
+    if transfer in ("resume", "restart"):
         target.write_bytes(body[:5])
+    elif transfer == "replace":
+        target.write_bytes(b"x" * len(body))
     file = DatasetFile(
         filename=target.name,
-        urls=["https://example.org/test.json"],
+        urls=[f"https://example.org/{target.name}"],
         size=len(body),
         id="test",
-        checksum=hashlib.md5(body).hexdigest(),
-        checksum_algorithm="md5",
+        checksum=hashlib.sha256(body).hexdigest(),
+        checksum_algorithm="sha256",
     )
-    client = _make_dataset_client(bodies={target.name: body})
-    failures, _ = _run_download_files(
-        tmp_path, client, [file], verify_size=False, verify_hash=True, max_retries=0
-    )
+    client = _make_dataset_client(bodies={})
+    if transfer == "resume":
+        client.get.return_value = _mock_response(
+            body[5:], status=206, content_range=f"bytes 5-{len(body) - 1}/{len(body)}"
+        )
+    else:
+        client.get.return_value = _mock_response(body[:5], body[5:])
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(
+            tmp_path,
+            client,
+            [file],
+            verify_size=verify_size,
+            verify_hash=True,
+            max_retries=0,
+        )
     assert not failures
     assert target.read_bytes() == body
+    assert stats.n_bytes == (len(body) - 5 if transfer == "resume" else len(body))
+    assert progress.tasks[0].completed == len(body)
+
+
+@pytest.mark.parametrize(
+    "verify_hash, verify_size, extra_bytes, reason",
+    [
+        (False, True, 0, "JSON error response"),
+        (True, True, 0, "JSON error response"),
+        (True, True, 1, "JSON error response"),
+        (True, False, 0, "Hash mismatch"),
+    ],
+)
+@pytest.mark.parametrize("restart", [False, True])
+def test_unverified_json_error(
+    tmp_path: Path,
+    restart: bool,
+    verify_hash: bool,
+    verify_size: bool,
+    extra_bytes: int,
+    reason: str,
+):
+    """Only a verified whole file can override the JSON error heuristic."""
+    body = b'{"error":"busy"}'
+    # Even a matching digest must not excuse a short body or a disabled check.
+    expected = body if extra_bytes or not verify_hash else b"other"
+    target = tmp_path / "metrics.json"
+    if restart:
+        target.write_bytes(b"old")
+    file = DatasetFile(
+        filename=target.name,
+        urls=[f"https://example.org/{target.name}"],
+        size=len(body) + extra_bytes,
+        id="test",
+        checksum=hashlib.sha256(expected).hexdigest(),
+        checksum_algorithm="sha256",
+    )
+    client = _make_dataset_client(bodies={target.name: body})
+    failures, stats = _run_download_files(
+        tmp_path,
+        client,
+        [file],
+        verify_hash=verify_hash,
+        verify_size=verify_size,
+        max_retries=0,
+    )
+    assert reason in failures[0][1].reason
+    assert stats.n_bytes == 0
+    if restart:
+        assert target.read_bytes() == b"old"
+    else:
+        assert not target.exists()
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_restart_json_before_timeout(tmp_path: Path, matches: bool):
+    """Only an unverified JSON error should take precedence over a timeout."""
+    body = b'{"error": 0.1}'
+    target = tmp_path / "metrics.json"
+    target.write_bytes(body[:5])
+    file = DatasetFile(
+        filename=target.name,
+        urls=[f"https://example.org/{target.name}"],
+        size=len(body),
+        id="test",
+        checksum=hashlib.sha256(body if matches else b"other").hexdigest(),
+        checksum_algorithm="sha256",
+    )
+    client = _make_dataset_client(bodies={})
+    client.get.return_value = _mock_response(body[:5], body[5:], niquests.ReadTimeout())
+    progress = Progress(disable=True)
+    with patch.object(_download, "_make_progress", return_value=progress):
+        failures, stats = _run_download_files(
+            tmp_path, client, [file], verify_hash=True, max_retries=0
+        )
+    reason = "Request timed out" if matches else "JSON error response"
+    assert reason in failures[0][1].reason
+    assert target.read_bytes() == body[:5]
+    assert stats.n_bytes == 0
+    assert progress.tasks[0].completed == 5
 
 
 @pytest.mark.parametrize("timeout", [True, False])
@@ -1783,9 +2159,11 @@ def test_retrieve_and_write_to_disk_none_size(tmp_path: Path):
     [
         (0, "0 B"),
         (512, "512 B"),
-        (1023, "1023 B"),
+        (999, "999 B"),
+        (1000, "1.0 kB"),
         (1024, "1.0 kB"),
         (1536, "1.5 kB"),
+        (1_500_000, "1.5 MB"),
         (1048576, "1.0 MB"),
     ],
 )
@@ -2265,17 +2643,29 @@ def test_source_cli_option_rejects_unknown():
     assert result.exit_code == 2
 
 
-def test_download_uses_source_env_var(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """OPENNEURO_SOURCE selects the source when none is passed explicitly."""
+def test_download_uses_source_env_var(tmp_path, monkeypatch, capsys):
+    """Use the configured mirror without assuming its version is an OpenNeuro tag."""
     monkeypatch.setenv("OPENNEURO_SOURCE", "nemar")
-    snapshot = Snapshot(id="ds004840:1.0.1", files=[])
-
-    with patch.object(
-        _metadata, "get_snapshot", return_value=snapshot
-    ) as mock_metadata:
+    files = [
+        _snapshot_file("unknown", annexed=True),
+        DatasetFile(id="new", filename="new", urls=["https://x/new"]),
+    ]
+    snapshot = Snapshot(id="ds004840:v2", files=files)
+    client = _make_dataset_client(bodies={"file": b"hello", "new": b"abc"})
+    with (
+        patch.object(_metadata, "get_snapshot", return_value=snapshot) as mock_metadata,
+        patch.object(_download.niquests, "AsyncSession") as session,
+    ):
+        session.return_value.__aenter__.return_value = client
         download(dataset="ds004840", target_dir=tmp_path)
 
     assert mock_metadata.call_args.kwargs["source"] == "nemar"
+    output = " ".join(capsys.readouterr().err.split())
+    assert "ds004840 from NEMAR" in output
+    assert "Snapshot: v2" in output
+    assert "Selected 2 files (total size unknown)" in output
+    assert "8/? bytes" in output
+    assert "Downloaded 2 files (8 B)." in output
 
 
 # -- Checksum sources --

@@ -22,6 +22,7 @@ from niquests.cookies import RequestsCookieJar
 
 from openneuro import __version__, _config
 from openneuro._console import _write_retry, cprint
+from openneuro._errors import UserError
 
 _T = TypeVar("_T")
 
@@ -132,6 +133,21 @@ def retry_reason_for_status(
     )
 
 
+def _chunked_error_reason(exc: niquests.exceptions.ChunkedEncodingError) -> str:
+    """Describe a broken response without echoing a potential redirect URL."""
+    # niquests can wrap an IncompleteRead with integer byte counts.
+    cause = exc.args[0] if exc.args else None
+    read = getattr(cause, "partial", None)
+    remaining = getattr(cause, "expected", None)
+    if isinstance(read, int) and isinstance(remaining, int):
+        return (
+            f"Response ended prematurely ({read} bytes read, {remaining} more expected)"
+        )
+    if isinstance(cause, str) and cause.startswith("Response ended prematurely"):
+        return "Response ended prematurely"
+    return "Incomplete or invalid response (ChunkedEncodingError)"
+
+
 def retry_reason_for_exception(exc: BaseException) -> RetryReason:
     """Describe one of the `allowed_retry_exceptions`."""
     # Check `Timeout` first: `ConnectTimeout` is a `ConnectionError` too.
@@ -139,8 +155,11 @@ def retry_reason_for_exception(exc: BaseException) -> RetryReason:
         reason = "Request timed out"
     elif isinstance(exc, niquests.ConnectionError):
         reason = "Could not connect (DNS or network error)"
+    elif isinstance(exc, niquests.exceptions.ChunkedEncodingError):
+        reason = _chunked_error_reason(exc)
     else:
-        reason = str(exc) or type(exc).__name__
+        # Transport exception messages can include a signed request URL.
+        reason = type(exc).__name__
     return RetryReason(reason=reason)
 
 
@@ -190,7 +209,7 @@ def retry_sync(
         if retry_reason is None:
             return result
         if retries_left <= 0:
-            raise RuntimeError(
+            raise UserError(
                 f"{retry_reason.reason} when {what}{failed_after(max_retries)}."
             )
         delay = retry_reason.delay(retry_backoff)

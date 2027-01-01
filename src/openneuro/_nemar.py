@@ -30,6 +30,7 @@ from typing import Any
 import niquests
 
 from openneuro._console import cprint
+from openneuro._errors import UserError, UserInputError
 from openneuro._http import (
     RetryReason,
     request_metadata,
@@ -78,7 +79,7 @@ def to_nemar_id(dataset_id: str) -> str:
     """
     match = _DATASET_ID_RE.match(dataset_id)
     if match is None:
-        raise ValueError(
+        raise UserInputError(
             f"Cannot download {dataset_id!r} from NEMAR: only OpenNeuro dataset "
             'IDs of the form "ds<number>" (e.g. ds004840) are mirrored there.'
         )
@@ -116,11 +117,11 @@ def _get_json(
     if response.status_code == 404:
         raise _NotFound(url)
     if not response.ok:
-        raise RuntimeError(f"Error when {what}: HTTP {response.status_code}.")
+        raise UserError(f"Error when {what}: HTTP {response.status_code}.")
     try:
         return response.json()
     except json.JSONDecodeError:
-        raise RuntimeError(
+        raise UserError(
             f"The NEMAR API returned a non-JSON response when {what}. "
             "Please open an issue at "
             "https://github.com/openneuro-py/openneuro-py/issues"
@@ -153,7 +154,7 @@ def _files_from_manifest(
 ) -> list[DatasetFile]:
     """Convert a NEMAR manifest into `DatasetFile`s."""
     if not isinstance(manifest, list):
-        raise RuntimeError(
+        raise UserError(
             f"The NEMAR manifest for {nemar_id} {version} was not a list. "
             "Please open an issue at "
             "https://github.com/openneuro-py/openneuro-py/issues"
@@ -227,16 +228,18 @@ def get_metadata(
             retry_backoff=retry_backoff,
         )
     except _NotFound:
-        raise RuntimeError(_not_mirrored_message(dataset_id))
+        raise _unavailable(
+            f"Dataset {dataset_id} is not available from NEMAR.\n\n"
+            "NEMAR mirrors EEG, MEG, and iEEG datasets published on OpenNeuro."
+        )
 
     version = (
         (versions_doc or {}).get("latest") if isinstance(versions_doc, dict) else None
     )
     if not version:
-        raise RuntimeError(
+        raise _unavailable(
             f"NEMAR lists {dataset_id} (as {nemar_id}) but has not published "
-            "any version of it yet, so there is nothing to download. Pass "
-            'source="openneuro" to download it from OpenNeuro instead.'
+            "any version of it yet."
         )
 
     # NEMAR's dataset-level metadata describes its latest version, which is the
@@ -257,11 +260,10 @@ def get_metadata(
         # Without the provenance record we cannot honour, or even report, an
         # OpenNeuro revision. That is fatal only if one was actually requested.
         if tag is not None:
-            raise RuntimeError(
+            raise _unavailable(
                 f"NEMAR does not record which OpenNeuro revision of "
                 f"{dataset_id} it mirrors, so revision {tag} cannot be "
-                'requested from it. Pass source="openneuro" to download that '
-                "revision from OpenNeuro instead."
+                "requested from it."
             )
         cprint(
             f"NEMAR does not record which OpenNeuro revision of {dataset_id} "
@@ -269,13 +271,10 @@ def get_metadata(
         )
         reported_tag = version
     elif tag is not None and tag != openneuro_tag:
-        raise RuntimeError(
+        raise _unavailable(
             f"NEMAR does not provide revision {tag} of {dataset_id}.\n\n"
             f"NEMAR mirrors a single snapshot per dataset, and currently holds "
-            f"OpenNeuro revision {openneuro_tag} (as NEMAR version {version}). "
-            f'Either request tag="{openneuro_tag}", or pass '
-            'source="openneuro" to download revision '
-            f"{tag} from OpenNeuro instead."
+            f"OpenNeuro revision {openneuro_tag} (as NEMAR version {version})."
         )
     else:
         reported_tag = openneuro_tag
@@ -289,30 +288,24 @@ def get_metadata(
             retry_backoff=retry_backoff,
         )
     except _NotFound:
-        raise RuntimeError(
-            f"NEMAR has no file manifest for {dataset_id} version {version}. "
-            'Pass source="openneuro" to download it from OpenNeuro instead.'
+        raise _unavailable(
+            f"NEMAR has no file manifest for {dataset_id} version {version}."
         )
 
     files = _files_from_manifest(manifest, nemar_id=nemar_id, version=version)
     if not files:
-        raise RuntimeError(
-            f"The NEMAR manifest for {dataset_id} version {version} lists no "
-            'files. Pass source="openneuro" to download it from OpenNeuro '
-            "instead."
+        raise _unavailable(
+            f"The NEMAR manifest for {dataset_id} version {version} lists no files."
         )
 
     return Snapshot(id=f"{dataset_id}:{reported_tag}", files=files)
 
 
-def _not_mirrored_message(dataset_id: str) -> str:
-    """Explain that NEMAR does not carry `dataset_id`."""
-    return (
-        f"Dataset {dataset_id} is not available from NEMAR.\n\n"
-        "NEMAR mirrors the EEG, MEG, and iEEG datasets published on OpenNeuro, "
-        "so datasets of other modalities — and datasets that have not been "
-        'mirrored yet — are not available there. Pass source="openneuro" to '
-        "download it from OpenNeuro instead."
+def _unavailable(reason: str) -> UserError:
+    """Suggest the appropriate way to switch sources."""
+    return UserError(
+        f'{reason} Pass source="openneuro" to download from OpenNeuro instead.',
+        cli_message=f"{reason} Try --source openneuro instead.",
     )
 
 
@@ -384,7 +377,7 @@ def get_checksums(
     mirrored_tag = snapshot.id.removeprefix(f"{dataset_id}:")
     if mirrored_tag != tag:
         cprint(
-            f"NEMAR mirrors revision {mirrored_tag} of {dataset_id}, but "
+            f"NEMAR reports snapshot {mirrored_tag} for {dataset_id}, but "
             f"revision {tag} is being downloaded, so its checksums do not "
             "apply. Continuing with OpenNeuro's own verification."
         )

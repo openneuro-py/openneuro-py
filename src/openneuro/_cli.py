@@ -1,13 +1,20 @@
-from typing import Annotated
+from typing import Annotated, Never
 
 import typer
 
 import openneuro
 import openneuro._console
 from openneuro._config import Source
-from openneuro._download import download, login
+from openneuro._download import _is_valid_metadata_timeout, download, login
+from openneuro._errors import UserError, UserInputError
 
 app = typer.Typer(no_args_is_help=True, pretty_exceptions_show_locals=False)
+
+
+def _fail(message: str) -> Never:
+    if message:  # A failed batch has already printed its summary.
+        typer.echo(f"Error: {message}", err=True)
+    raise typer.Exit(code=1) from None
 
 
 @app.command(name="download")
@@ -95,32 +102,58 @@ def download_cli(
             show_default=False,
         ),
     ] = None,
+    no_progress: Annotated[
+        bool,
+        typer.Option(
+            "--no-progress",
+            help="Hide progress bars but keep status messages and warnings.",
+        ),
+    ] = False,
 ) -> None:
     """Download datasets from OpenNeuro."""
+    if not _is_valid_metadata_timeout(metadata_timeout):
+        raise typer.BadParameter(
+            "Must be positive and finite.", param_hint="--metadata-timeout"
+        )
     if nemar_checksums and not verify_hash:
         raise typer.BadParameter(
             "--nemar-checksums cannot be combined with --no-verify-hash: the "
             "first asks for NEMAR verification, the second for none."
         )
-    download(
-        dataset=dataset,
-        tag=tag,
-        target_dir=target_dir,
-        include=include,
-        exclude=exclude,
-        verify_hash="nemar" if nemar_checksums else verify_hash,
-        verify_size=verify_size,
-        max_retries=max_retries,
-        max_concurrent_downloads=max_concurrent_downloads,
-        metadata_timeout=metadata_timeout,
-        source=source,
-    )
+    try:
+        download(
+            dataset=dataset,
+            tag=tag,
+            target_dir=target_dir,
+            include=include,
+            exclude=exclude,
+            verify_hash="nemar" if nemar_checksums else verify_hash,
+            verify_size=verify_size,
+            max_retries=max_retries,
+            max_concurrent_downloads=max_concurrent_downloads,
+            metadata_timeout=metadata_timeout,
+            source=source,
+            progress=not no_progress,
+        )
+    except UserError as exc:
+        _fail(exc.cli_message)
+    except (
+        UserInputError,
+        FileExistsError,
+        NotADirectoryError,
+        IsADirectoryError,
+        PermissionError,
+    ) as exc:
+        _fail(str(exc) or type(exc).__name__)
 
 
 @app.command(name="login")
 def login_cli() -> None:
     """Login to OpenNeuro and store an access token."""
-    login()
+    try:
+        login()
+    except OSError as exc:
+        _fail(f"Could not save the OpenNeuro configuration: {exc}")
 
 
 def show_version_callback(show_version: bool) -> None:

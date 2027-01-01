@@ -18,8 +18,10 @@ download
 import asyncio
 import contextlib
 import dataclasses
+import errno
 import json
 import logging
+import math
 import re
 import tempfile
 import threading
@@ -38,6 +40,7 @@ from urllib.parse import urlsplit
 
 import aiofiles
 import niquests
+from rich import filesize
 from rich.markup import escape
 from rich.progress import (
     BarColumn,
@@ -55,6 +58,7 @@ from openneuro._config import Source, get_source, init_config
 from openneuro._console import _probe_unicode as _probe_unicode
 from openneuro._console import _unicode, _write_retry, console, cprint
 from openneuro._console import unicode_ok as unicode_ok
+from openneuro._errors import UserError
 from openneuro._http import (
     OPENNEURO_URL_PREFIX,
     RetryReason,
@@ -217,17 +221,35 @@ def _range_rejected(
 
 
 class _DownloadError(Exception):
-    """Terminal per-file download failure.
-
-    Carries a short human-readable reason, the direct download URL (may be
-    empty when no URL was available), and a dataset-level debug hint.
-    """
+    """Terminal per-file failure with a reason, optional host and dataset hint."""
 
     def __init__(self, reason: str, hint: str, url: str = "") -> None:
         super().__init__(reason)
         self.reason = reason
         self.hint = hint
-        self.url = url
+        # Direct URLs can be presigned. Never fall back to the raw URL, even
+        # when the failure was caused by a malformed address.
+        self.host = None
+        with contextlib.suppress(ValueError):
+            parts = urlsplit(url)
+            # Port validation is lazy. A slash in userinfo can otherwise
+            # leave a username masquerading as the host in "user:pass".
+            _ = parts.port
+            self.host = parts.hostname
+
+
+def _unexpected_failure_reason(exc: BaseException) -> str:
+    """Keep useful structured details without echoing arbitrary request text."""
+    name = type(exc).__name__
+    if isinstance(exc, KeyError) and len(exc.args) == 1:
+        key = exc.args[0]
+        if isinstance(key, str) and key.isidentifier():
+            return f"{name}: {key!r}"
+    if isinstance(exc, niquests.HTTPError) and exc.response is not None:
+        return f"{name}: HTTP {exc.response.status_code}"
+    if isinstance(exc, OSError) and isinstance(exc.errno, int):
+        return f"{name}: {errno.errorcode.get(exc.errno, exc.errno)}"
+    return name
 
 
 @dataclasses.dataclass(frozen=True)
@@ -500,8 +522,7 @@ async def _attempt_download(
                         # E.g. a 206 to the fallback GET, which had no Range.
                         resume.require_full_get = True
                         raise _RetryableError(
-                            f"Invalid Content-Range when resuming {info.remote_path}: "
-                            f"{response.headers.get('Content-Range')!r} "
+                            f"Invalid Content-Range when resuming {info.remote_path} "
                             f"(HTTP {response.status_code})"
                         )
                 elif local_file_size > 0 and resume.replacement_dir is None:
@@ -533,6 +554,13 @@ async def _attempt_download(
 
 
 _JSON_ERROR_LIMIT = 200
+_JSON_ERROR_REASONS = {
+    "busy": "Server busy",
+    "server busy": "Server busy",
+    "permission denied": "Permission denied",
+    "access denied": "Access denied",
+    "not found": "Not found",
+}
 
 
 def _check_json_error(data: bytes, remote_path: str) -> None:
@@ -542,39 +570,32 @@ def _check_json_error(data: bytes, remote_path: str) -> None:
     except (UnicodeDecodeError, json.JSONDecodeError):
         return
     if isinstance(payload, dict) and list(payload) == ["error"]:
-        raise _JSONErrorResponse(
-            f"Error downloading {remote_path}: got JSON error response: {payload}"
-        )
+        # Even an unsigned URL may redirect to a signed one. Report only
+        # known categories, never the server's original text.
+        reason = f"Error downloading {remote_path}: got JSON error response"
+        error = payload["error"]
+        if isinstance(error, str):
+            category = _JSON_ERROR_REASONS.get(error.strip().casefold())
+            if category:
+                reason += f": {category}"
+        raise _JSONErrorResponse(reason)
 
 
 async def _read_restart_prefix(
-    chunks: AsyncIterator[bytes], *, remote_path: str, expected_size: int | None
-) -> bytes:
-    """Keep the old file until a restart outgrows a JSON error or is complete."""
+    chunks: AsyncIterator[bytes], *, remote_path: str
+) -> tuple[bytes, Exception | None]:
+    """Buffer a possible JSON error along with any subsequent stream failure."""
     pending = b""
     try:
         async for chunk in chunks:
             pending += chunk
             if len(pending) >= _JSON_ERROR_LIMIT:
-                return pending
-    except allowed_retry_exceptions:
-        # Report a complete error even if the stream subsequently timed out.
-        if expected_size is not None:
-            _check_json_error(pending, remote_path)
-        raise
+                break
+    except allowed_retry_exceptions as exc:
+        return pending, exc
     if not pending:
         raise _RetryableError(f"Empty response when restarting {remote_path}")
-    # Like for fresh downloads, the JSON error check is tied to size
-    # verification: a real file such as {"error": 0.1} looks the same, so with
-    # verify_size=False the body is accepted (verify_hash can still catch it).
-    if expected_size is not None:
-        _check_json_error(pending, remote_path)
-        if len(pending) != expected_size:
-            raise _RetryableError(
-                f"Size mismatch for {remote_path}: expected {expected_size} bytes, "
-                f"but downloaded {len(pending)} bytes"
-            )
-    return pending
+    return pending, None
 
 
 async def _retrieve_and_write_to_disk(
@@ -595,14 +616,6 @@ async def _retrieve_and_write_to_disk(
     """Return bytes retained from this and earlier attempts of the same run."""
     restarting = mode == "wb" and local_file_size > 0
     chunks = aiter(await response.iter_content())
-    prefix = b""
-    if restarting:
-        prefix = await _read_restart_prefix(
-            chunks,
-            remote_path=remote_path,
-            expected_size=remote_file_size if verify_size else None,
-        )
-
     hash = None
     if expected_checksum is not None:
         remote_file_hash, hash_algorithm = expected_checksum
@@ -612,6 +625,45 @@ async def _retrieve_and_write_to_disk(
             )
         else:
             hash = _verification.make_hasher(hash_algorithm, size=remote_file_size)
+
+    def needs_json_check(size: int) -> bool:
+        # A verified file can itself look like an error, e.g. {"error": 0.1}.
+        if not verify_size or size >= _JSON_ERROR_LIMIT:
+            return False
+        return (
+            hash is None
+            or (remote_file_size is not None and size != remote_file_size)
+            or hash.hexdigest() != remote_file_hash
+        )
+
+    def hash_mismatch() -> _RetryableError | None:
+        if hash is None or (got := hash.hexdigest()) == remote_file_hash:
+            return None
+        return _RetryableError(
+            f"Hash mismatch for {remote_path}: expected {remote_file_hash}, got {got}"
+        )
+
+    prefix = b""
+    if restarting:
+        prefix, restart_error = await _read_restart_prefix(
+            chunks, remote_path=remote_path
+        )
+        if hash is not None:
+            hash.update(prefix)
+        if needs_json_check(len(prefix)):
+            _check_json_error(prefix, remote_path)
+        if restart_error is not None:
+            raise restart_error
+        if len(prefix) < _JSON_ERROR_LIMIT:
+            # We reached EOF. Validate the entire replacement before truncating
+            # the partial file; larger responses continue streaming as usual.
+            if verify_size and len(prefix) != remote_file_size:
+                raise _RetryableError(
+                    f"Size mismatch for {remote_path}: expected {remote_file_size} "
+                    f"bytes, but downloaded {len(prefix)} bytes"
+                )
+            if error := hash_mismatch():
+                raise error
 
     stream_error = None
     async with aiofiles.open(outfile, mode=mode) as f:
@@ -623,8 +675,6 @@ async def _retrieve_and_write_to_disk(
             resume.require_full_get = False
             progress.update(overall_task, advance=len(prefix) - local_file_size)
             local_file_size = len(prefix)
-            if hash is not None:
-                hash.update(prefix)
         # A transient per-file task that is removed once the file is done, so
         # completed downloads leave no leftover bars behind (gh-323).
         file_task = progress.add_task(
@@ -657,7 +707,7 @@ async def _retrieve_and_write_to_disk(
 
     if verify_size:
         local_file_size = outfile.stat().st_size
-        if not restarting and local_file_size < _JSON_ERROR_LIMIT:
+        if not restarting and needs_json_check(local_file_size):
             try:
                 _check_json_error(outfile.read_bytes(), remote_path)
             except OSError:
@@ -693,16 +743,11 @@ async def _retrieve_and_write_to_disk(
             f"{local_file_size} bytes"
         )
 
-    if hash is not None:
-        got = hash.hexdigest()
-        if got != remote_file_hash:
-            # Discard rejected bytes even on the last attempt. Otherwise a
-            # later run without a checksum could accept them by size alone.
-            discard_response()
-            raise _RetryableError(
-                f"Hash mismatch for {remote_path}: "
-                f"expected {remote_file_hash}, got {got}"
-            )
+    if error := hash_mismatch():
+        # Discard rejected bytes even on the last attempt. Otherwise a
+        # later run without a checksum could accept them by size alone.
+        discard_response()
+        raise error
 
     return resume.retained_bytes
 
@@ -719,7 +764,7 @@ async def _refresh_progress(progress: Progress, interval: float = 0.1) -> None:
         progress.refresh()
 
 
-def _make_progress() -> Progress:
+def _make_progress(*, enabled: bool) -> Progress:
     """Create the progress display shown while downloading files.
 
     A single `rich` progress display drives both the persistent "Overall"
@@ -736,6 +781,7 @@ def _make_progress() -> Progress:
         TransferSpeedColumn(),
         TimeRemainingColumn(),
         console=console,
+        disable=not enabled,
     )
 
 
@@ -750,7 +796,7 @@ def _validated_outfile(filename: str, *, target_dir: Path, dataset_id: str) -> P
     """
 
     def _reject(why: str) -> RuntimeError:
-        return RuntimeError(
+        return UserError(
             f"The file list for {dataset_id} contains the unusable path "
             f"{filename!r} ({why}), which would be written outside the "
             f"download directory {target_dir}. Please open an issue at "
@@ -785,6 +831,7 @@ async def _download_files(
     stats: _DownloadStats,
     dataset_id: str,
     debug_hint: str,
+    show_progress: bool = True,
 ) -> list[tuple[str, _DownloadError]]:
     """Download files concurrently, returning a list of per-file failures."""
     # Semaphore (counter) to limit maximum number of concurrent download
@@ -827,7 +874,7 @@ async def _download_files(
             )
         )
 
-    total_bytes = sum(fi.size or 0 for fi in file_infos)
+    total_bytes = _total_size(file_infos)
     # Cache both the redirecting origin and its destination even when
     # downloading one file at a time. pool_maxsize applies per origin.
     async with niquests.AsyncSession(
@@ -841,7 +888,7 @@ async def _download_files(
         # just on the GraphQL query that hands out the URLs (gh-367).
         # The jar is domain-scoped, so pre-signed S3 URLs never see the token.
         client.cookies.update(auth_cookies())
-        with _make_progress() as progress:
+        with _make_progress(enabled=show_progress) as progress:
             overall_task = progress.add_task("Overall", total=total_bytes)
             context = _DownloadContext(
                 client=client,
@@ -860,14 +907,12 @@ async def _download_files(
             download_tasks = [
                 _download_file(info=fi, context=context) for fi in file_infos
             ]
-            remote_paths = [fi.remote_path for fi in file_infos]
-            del file_infos
             # rich disables its background auto-refresh thread in Jupyter, so
             # drive refreshes ourselves on the download's event loop; otherwise
             # the bars would render once and then appear frozen (gh-323).
             refresher = (
                 asyncio.ensure_future(_refresh_progress(progress))
-                if console.is_jupyter
+                if show_progress and console.is_jupyter
                 else None
             )
             try:
@@ -880,25 +925,16 @@ async def _download_files(
                     progress.refresh()  # paint the final state
 
     failures: list[tuple[str, _DownloadError]] = list(pre_failures)
-    for remote_path, result in zip(remote_paths, results):
+    for info, result in zip(file_infos, results):
         if isinstance(result, _DownloadError):
-            failures.append((remote_path, result))
+            failures.append((info.remote_path, result))
         elif isinstance(result, asyncio.CancelledError):
             raise result
         elif isinstance(result, BaseException):
-            # Unexpected exception — wrap it so it ends up in the summary too.
-            # Keep the type: these are bugs rather than download failures, and
-            # a bare message like "'urls'" says nothing without its KeyError.
-            detail = str(result)
-            name = type(result).__name__
-            failures.append(
-                (
-                    remote_path,
-                    _DownloadError(
-                        reason=f"{name}: {detail}" if detail else name, hint=""
-                    ),
-                )
+            error = _DownloadError(
+                reason=_unexpected_failure_reason(result), hint="", url=info.url
             )
+            failures.append((info.remote_path, error))
     return failures
 
 
@@ -998,10 +1034,9 @@ def _get_local_tag(*, dataset_id: str, dataset_dir: Path) -> str | None:
         return None
 
     if "DatasetDOI" not in local_json:
-        raise RuntimeError(
+        raise UserError(
             'Local "dataset_description.json" does not contain '
-            '"DatasetDOI" field. Are you sure this is the '
-            "correct directory?"
+            '"DatasetDOI". Check the target directory.'
         )
 
     local_doi = local_json["DatasetDOI"]
@@ -1018,13 +1053,13 @@ def _get_local_tag(*, dataset_id: str, dataset_dir: Path) -> str | None:
     nemar_doi = _NEMAR_DOI_RE.match(local_doi)
     match = openneuro_doi or nemar_doi
     if match is None or match["number"] != dataset_id.removeprefix("ds"):
-        raise RuntimeError(
-            f"The existing dataset in the target directory "
-            f"appears to be different from the one you "
-            f'requested to download. "DatasetDOI" field in '
-            f'local "dataset_description.json": '
-            f"{local_json['DatasetDOI']}. "
-            f"Requested dataset: {dataset_id}"
+        message = (
+            f"The existing dataset in the target directory appears to be different "
+            f"from {dataset_id}."
+        )
+        raise UserError(
+            f"{message} Local DatasetDOI: {local_doi}",
+            cli_message=f"{message} Choose a different target directory.",
         )
 
     if openneuro_doi is None:
@@ -1049,8 +1084,8 @@ def _print_download_failures(failures: list[tuple[str, _DownloadError]]) -> None
     for remote_path, exc in failures:
         lines.append(f"  {remote_path}")
         lines.append(f"    {arrow} {exc.reason}")
-        if exc.url:
-            lines.append(f"    {arrow} {exc.url}")
+        if exc.host:
+            lines.append(f"    {arrow} Host: {exc.host}")
     # The debug hint is dataset-level — print once.
     hint = next((exc.hint for _, exc in failures if exc.hint), None)
     if hint:
@@ -1061,20 +1096,52 @@ def _print_download_failures(failures: list[tuple[str, _DownloadError]]) -> None
         "Re-run this command to retry; already-downloaded files will be skipped."
     )
     cprint("\n".join(lines), level=logging.WARNING)
-    raise RuntimeError(
+    cprint(
+        "If the problem persists, please report it at\n"
+        "https://github.com/openneuro-py/openneuro-py/issues",
+        cli_only=True,
+    )
+    raise UserError(
         f"Failed to download {n} {noun}. "
-        "Re-run this command to retry; already-downloaded files will be skipped."
+        "Re-run this command to retry; already-downloaded files will be skipped.",
+        cli_message="",
     )
 
 
+def _total_size(files: Iterable[DatasetFile | _FileInfo]) -> int | None:
+    """Return the total only if every file has a known size."""
+    total = 0
+    for file in files:
+        if file.size is None:
+            return None
+        total += file.size
+    return total
+
+
+def _file_count(count: int) -> str:
+    return f"{count} file" if count == 1 else f"{count} files"
+
+
 def _format_size(num_bytes: int) -> str:
-    """Return a human-readable size like `0 B`, `12.3 kB`, or `1.2 GB`."""
-    size = float(num_bytes)
-    for unit in ("B", "kB", "MB", "GB", "TB"):
-        if abs(size) < 1024 or unit == "TB":
-            break
-        size /= 1024
-    return f"{num_bytes} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+    """Use Rich's decimal units, keeping the compact B suffix for bytes."""
+    return f"{num_bytes} B" if num_bytes < 1000 else filesize.decimal(num_bytes)
+
+
+def _download_summary(*, selected: int, stats: _DownloadStats) -> str:
+    """Summarize a successful download, including files skipped locally."""
+    if not selected:
+        return "No files selected."
+    if not stats.n_files:
+        if selected == 1:
+            return "The file is already present."
+        return f"All {selected} files are already present."
+
+    size = _format_size(stats.n_bytes)
+    summary = f"Downloaded {_file_count(stats.n_files)} ({size})."
+    already_present = selected - stats.n_files
+    if already_present:
+        summary += f" {_file_count(already_present)} already present."
+    return summary
 
 
 def _run_coroutine_blocking(coroutine: Coroutine[Any, Any, _T]) -> _T:
@@ -1116,6 +1183,10 @@ def _run_coroutine_blocking(coroutine: Coroutine[Any, Any, _T]) -> _T:
     return result["value"]
 
 
+def _is_valid_metadata_timeout(timeout: float) -> bool:
+    return timeout > 0 and math.isfinite(timeout)
+
+
 def download(
     *,
     dataset: str,
@@ -1129,6 +1200,7 @@ def download(
     max_concurrent_downloads: int = 5,
     metadata_timeout: float = 15.0,
     source: Source | None = None,
+    progress: bool = True,
 ) -> None:
     """Download datasets from OpenNeuro.
 
@@ -1221,31 +1293,25 @@ def download(
 
         If `None`, the `OPENNEURO_SOURCE` environment variable is consulted,
         falling back to `"openneuro"`.
+    progress
+        Show download progress bars by default. Set to `False` to hide them
+        without changing logging, warnings, or the download summary.
 
     """
     if max_retries < 0:
         raise ValueError("max_retries must be at least 0.")
     if max_concurrent_downloads < 1:
         raise ValueError("max_concurrent_downloads must be at least 1.")
+    if not _is_valid_metadata_timeout(metadata_timeout):
+        raise ValueError("metadata_timeout must be positive and finite.")
     source = get_source(source)
 
-    msg_problems = "problems 🤯" if unicode_ok else "problems"
-    msg_bugs = "bugs 🪲" if unicode_ok else "bugs"
-    msg_hello = "👋 Hello!" if unicode_ok else "Hello!"
-    msg_great_to_see_you = "Great to see you!"
-    if unicode_ok:
-        msg_great_to_see_you += " 🤗"
-    msg_please = "👉 Please" if unicode_ok else "   Please"
-
-    msg = (
-        f"\n{msg_hello} This is openneuro-py {__version__}. "
-        f"{msg_great_to_see_you}\n\n"
-        f"   {msg_please} report {msg_problems} and {msg_bugs} at\n"
-        f"      https://github.com/openneuro-py/openneuro-py/issues\n"
+    greeting = _unicode(
+        f"Hello! This is openneuro-py {__version__}.", emoji="👋", end=""
     )
-    cprint(msg, cli_only=True)
-    where = f"{dataset} from NEMAR" if source == "nemar" else dataset
-    cprint(_unicode(f"Preparing to download {where}", emoji="🌍"))
+    cprint(f"\n{greeting}\n", cli_only=True)
+    provider = "NEMAR" if source == "nemar" else "OpenNeuro"
+    cprint(_unicode(f"Fetching metadata for {dataset} from {provider}", emoji="🌍"))
 
     if target_dir is None:
         target_dir = Path(dataset)
@@ -1262,8 +1328,11 @@ def download(
         retry_backoff=retry_backoff,
         metadata_timeout=metadata_timeout,
     )
-    del tag
-    tag = metadata.id.replace(f"{dataset}:", "")
+    tag = metadata.id.removeprefix(f"{dataset}:")
+    # Without provenance, NEMAR reports its own version instead of an OpenNeuro tag.
+    label = "Snapshot" if source == "nemar" else "Revision"
+    cprint(_unicode(f"{label}: {tag}", end=""))
+    cprint(_unicode(f"Destination: {target_dir}", end=""))
     if target_dir.exists():
         # Once we find the first child, we know the directory is not empty, so we can
         # stop iterating immediately.
@@ -1279,7 +1348,7 @@ def download(
                 cprint(
                     "The existing files carry NEMAR's identifier rather than "
                     "an OpenNeuro revision, so the local revision cannot be "
-                    "determined. Each file is verified individually regardless."
+                    "determined."
                 )
             elif local_tag is None:
                 cprint(
@@ -1290,10 +1359,8 @@ def download(
                 )
             elif local_tag != tag:
                 raise FileExistsError(
-                    f"You requested to download revision {tag}, but "
-                    f"revision {local_tag} exists locally in the designated "
-                    f"target directory. Please either remove this dataset or "
-                    f"specify a different target directory, and try again."
+                    f"You requested {label.lower()} {tag}, but revision {local_tag} "
+                    "exists locally. Choose a different target directory."
                 )
 
     files = _planning.select_files(metadata.files, include=include, exclude=exclude)
@@ -1309,12 +1376,11 @@ def download(
             metadata_timeout=metadata_timeout,
         )
 
-    msg = (
-        f"Checking {len(files)} files, downloading as needed "
-        f"({max_concurrent_downloads} concurrent downloads)."
-    )
+    total = _total_size(files)
+    size = "total size unknown" if total is None else f"{_format_size(total)} total"
+    msg = f"Selected {_file_count(len(files))} ({size}). Downloading as needed."
     cprint(_unicode(msg, emoji="📥", end=""))
-    if not console.is_jupyter:
+    if progress and not console.is_jupyter:
         cprint("")  # Blank line before the progress bars (terminal only)
 
     stats = _DownloadStats()
@@ -1331,6 +1397,7 @@ def download(
         stats=stats,
         dataset_id=dataset,
         debug_hint=_metadata.debug_hint(dataset_id=dataset, tag=tag, source=source),
+        show_progress=progress,
     )
 
     # Block until the download actually finishes, even when a loop is already
@@ -1341,11 +1408,6 @@ def download(
     if failures:
         _print_download_failures(failures)
 
-    n_files = stats.n_files
-    plural = "file" if n_files == 1 else "files"
-    summary = (
-        f"Finished downloading {dataset} "
-        f"(downloaded {n_files} {plural} and {_format_size(stats.n_bytes)}).\n"
-    )
-    cprint(_unicode(summary, emoji="✅", end=""))
+    summary = _download_summary(selected=len(files), stats=stats)
+    cprint(_unicode(summary + "\n", emoji="✅", end=""))
     cprint(_unicode("Please enjoy your brains.\n", emoji="🧠", end=""), cli_only=True)
