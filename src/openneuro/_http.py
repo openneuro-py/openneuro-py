@@ -22,7 +22,7 @@ from niquests.cookies import RequestsCookieJar
 
 from openneuro import __version__, _config
 from openneuro._console import _write_retry, cprint
-from openneuro._errors import UserError
+from openneuro._errors import UserError, UserInputError
 
 _T = TypeVar("_T")
 
@@ -64,6 +64,8 @@ def auth_cookies(*, announce: bool = False) -> RequestsCookieJar:
     jar = RequestsCookieJar()
     try:
         token = _config.get_token()
+    except UserInputError:
+        raise
     except ValueError:
         return jar  # No login
     jar.set("accessToken", token, domain=_OPENNEURO_HOST, path="/")

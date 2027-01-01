@@ -122,11 +122,18 @@ def get_token() -> str:
 
     Raises
     ------
+    UserInputError
+        When the environment key contains non-printable characters.
     ValueError
         When no token has been configured yet.
 
     """
     if token := os.getenv("OPENNEURO_API_KEY", "").strip():
+        # HTTP header errors can include the entire cookie value.
+        if not token.isprintable():
+            raise UserInputError(
+                "OPENNEURO_API_KEY must not contain control characters or line breaks."
+            )
         return token
     if not CONFIG_PATH.exists():
         raise ValueError(
