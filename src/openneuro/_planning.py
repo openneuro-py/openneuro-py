@@ -4,6 +4,7 @@ from collections.abc import Iterable, Sequence
 from difflib import get_close_matches
 
 from openneuro import _glob
+from openneuro._errors import UserError
 from openneuro._models import DatasetFile
 
 _ESSENTIAL_FILES = {
@@ -70,13 +71,16 @@ def _unmatched_include(pattern: str, filenames: list[str]) -> RuntimeError:
     """Suggest similar filenames for literal paths only."""
     has_glob = any(c in pattern for c in "*?[")
     maybe = [] if has_glob else get_close_matches(pattern, filenames)
+    cli_message = f"No files matched --include {pattern!r}."
     if maybe:
         extra = "Perhaps you mean one of these paths:\n- " + "\n- ".join(maybe) + "\n"
+        cli_message += " Did you mean " + " or ".join(map(repr, maybe)) + "?"
     else:
         extra = "There were no similar filenames found in the metadata. "
-    return RuntimeError(
+    return UserError(
         f"Could not find path in the dataset:\n- {pattern}\n{extra}"
-        "Please check your includes."
+        "Please check your includes.",
+        cli_message=cli_message,
     )
 
 

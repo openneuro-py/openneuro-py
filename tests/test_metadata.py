@@ -200,14 +200,21 @@ def test_retry_request_honours_retry_after():
 
 
 @pytest.mark.parametrize(
-    "_mock_gql_response",
-    [{"status_code": 401, "json_error": json.JSONDecodeError("", "", 0)}],
-    indirect=True,
+    ("_mock_gql_response", "expected"),
+    [
+        (
+            {"status_code": 400, "json_error": json.JSONDecodeError("", "", 0)},
+            "HTTP 400",
+        ),
+        ({"status_code": 401}, "HTTP 401.*openneuro-py login"),
+        ({"status_code": 403}, "HTTP 403.*openneuro-py login"),
+    ],
+    indirect=["_mock_gql_response"],
 )
 @pytest.mark.usefixtures("_no_token", "_mock_gql_response")
-def test_safe_query_raises_on_non_retryable_non_json():
-    """_safe_query raises RuntimeError for non-retryable non-JSON responses."""
-    with pytest.raises(RuntimeError, match="HTTP 401"):
+def test_safe_query_non_retryable_error(expected):
+    """Keep the HTTP status and suggest login only for access failures."""
+    with pytest.raises(RuntimeError, match=expected):
         _metadata._safe_query("query { test }")
 
 
