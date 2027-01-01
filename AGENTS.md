@@ -1,13 +1,13 @@
 # Agent execution
 
 In the restricted VS Code Agent Host sandbox on macOS, request elevated
-execution directly for Git and `uv run` (Git config, Xcode and uv caches).
+execution directly for Git and `uv run --locked` (Git config, Xcode and uv caches).
 In linked worktrees, set `LEFTHOOK_NO_AUTO_INSTALL=1` to avoid rewriting
 shared hooks when running Lefthook or committing.
 
 ## Development
 
-- Run Python and its tools via `uv run`. Use `uv add` or `uv remove` for
+- Run Python and its tools via `uv run --locked`. Use `uv add` or `uv remove` for
   dependency changes and commit the updated lockfile. Support Python 3.11+.
 - Add regression tests for bug fixes. Keep the Python API, CLI help and
   documentation consistent when changing behavior.
