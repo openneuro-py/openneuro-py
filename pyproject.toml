@@ -16,7 +16,7 @@ classifiers = [
 dependencies = [
   "aiofiles>=0.5",
   "niquests>=3.18.8",
-  "platformdirs",
+  "platformdirs>=3",
   "pydantic>=2.4",
   "rich>=13.8",
   "typer>=0.24.0",
