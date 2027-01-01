@@ -161,15 +161,23 @@ notebooks. This doesn't change logging.
 
 `on.list_files()` fetches only snapshot metadata and returns dataset-relative
 paths. Pin the same revision in both calls so you download from the snapshot
-you inspected:
+you inspected.
+
+`include` expects glob patterns, not literal paths. Use `glob.escape()` so
+characters like `[` in `photo[1].jpg` match literally, and prefix each pattern
+with `/` to match from the dataset root:
 
 ```python
+import glob
+
 import openneuro as on
 
 tag = "1.0.1"
 paths = on.list_files(dataset="ds000246", tag=tag)
 photos = [
-    path for path in paths if path.startswith("sub-0001/meg/") and path.endswith(".jpg")
+    "/" + glob.escape(path)
+    for path in paths
+    if path.startswith("sub-0001/meg/") and path.endswith(".jpg")
 ]
 if photos:
     on.download(dataset="ds000246", tag=tag, include=photos)
