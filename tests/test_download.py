@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -75,7 +76,7 @@ def test_download_invalid_tag(
     tmp_path: Path, dataset_id=dataset_id_on, invalid_tag=invalid_tag
 ):
     """Test handling of a non-existent tag."""
-    with pytest.raises(RuntimeError, match="snapshot.*does not exist"):
+    with pytest.raises(RuntimeError, match=r"snapshot.*does not exist"):
         download(dataset=dataset_id, tag=invalid_tag, target_dir=tmp_path)
 
 
@@ -100,7 +101,9 @@ def test_resume_download(tmp_path: Path):
 
     # Try to "resume" from a different dataset
     new_dataset = "ds000117"
-    with pytest.raises(RuntimeError, match="existing dataset.*appears to be different"):
+    with pytest.raises(
+        RuntimeError, match=r"existing dataset.*appears to be different"
+    ):
         download(dataset=new_dataset, target_dir=tmp_path, include=include)
 
     # Remove "DatasetDOI" from JSON
@@ -1225,14 +1228,14 @@ def test_partial_download_failure(tmp_path: Path, capsys, progress: bool) -> Non
         patch.object(_metadata, "get_snapshot", return_value=metadata),
         patch.object(_download, "_get_local_tag", return_value=None),
         patch.object(_download, "_download_file", side_effect=patched_download_file),
+        pytest.raises(RuntimeError, match="Failed to download 1 file"),
     ):
-        with pytest.raises(RuntimeError, match="Failed to download 1 file"):
-            download(
-                dataset="ds000117",
-                source="openneuro",
-                target_dir=tmp_path,
-                progress=progress,
-            )
+        download(
+            dataset="ds000117",
+            source="openneuro",
+            target_dir=tmp_path,
+            progress=progress,
+        )
 
     assert fail_filename in attempted
     assert len(attempted) > 1
@@ -1415,9 +1418,11 @@ def test_parse_retry_after(value: str | None, expected: float | None):
 
 def test_negative_max_retries(tmp_path: Path):
     """Reject negative retry counts before making any metadata requests."""
-    with patch.object(_metadata, "get_snapshot") as metadata:
-        with pytest.raises(ValueError, match="max_retries must be at least 0"):
-            download(dataset="ds000117", target_dir=tmp_path, max_retries=-1)
+    with (
+        patch.object(_metadata, "get_snapshot") as metadata,
+        pytest.raises(ValueError, match="max_retries must be at least 0"),
+    ):
+        download(dataset="ds000117", target_dir=tmp_path, max_retries=-1)
     metadata.assert_not_called()
 
 
@@ -1458,11 +1463,11 @@ def test_max_concurrent_downloads_cli_validation():
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), float("-inf")])
 def test_invalid_metadata_timeout(timeout, tmp_path):
     """Reject invalid timeouts before requesting metadata."""
-    with patch.object(_metadata, "get_snapshot") as metadata:
-        with pytest.raises(
-            ValueError, match="metadata_timeout must be positive and finite"
-        ):
-            download(dataset="ds000117", target_dir=tmp_path, metadata_timeout=timeout)
+    with (
+        patch.object(_metadata, "get_snapshot") as metadata,
+        pytest.raises(ValueError, match="metadata_timeout must be positive and finite"),
+    ):
+        download(dataset="ds000117", target_dir=tmp_path, metadata_timeout=timeout)
     metadata.assert_not_called()
 
 
@@ -2495,24 +2500,28 @@ def test_connections_bounded_by_pool_not_file_count(tmp_path: Path):
 def test_size_mismatch_uses_remote_path(tmp_path: Path):
     """Error message must contain remote_path, not the local outfile path."""
     remote_path = "sub-01/meg/file.fif"
-    with pytest.raises(_download._RetryableError, match=remote_path) as exc_info:
-        with _progress_and_task() as (progress, overall_task):
-            asyncio.run(
-                _retrieve_and_write_to_disk(
-                    response=_mock_response(b"hello"),
-                    resume=_download._ResumeState(),
-                    outfile=tmp_path / "test.txt",
-                    remote_path=remote_path,
-                    mode="wb",
-                    desc="test",
-                    local_file_size=0,
-                    remote_file_size=999_999,  # intentional mismatch
-                    expected_checksum=None,
-                    verify_size=True,
-                    progress=progress,
-                    overall_task=overall_task,
-                )
+    with (
+        pytest.raises(
+            _download._RetryableError, match=re.escape(remote_path)
+        ) as exc_info,
+        _progress_and_task() as (progress, overall_task),
+    ):
+        asyncio.run(
+            _retrieve_and_write_to_disk(
+                response=_mock_response(b"hello"),
+                resume=_download._ResumeState(),
+                outfile=tmp_path / "test.txt",
+                remote_path=remote_path,
+                mode="wb",
+                desc="test",
+                local_file_size=0,
+                remote_file_size=999_999,  # intentional mismatch
+                expected_checksum=None,
+                verify_size=True,
+                progress=progress,
+                overall_task=overall_task,
             )
+        )
     assert str(tmp_path) not in str(exc_info.value)
 
 

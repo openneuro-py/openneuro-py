@@ -64,7 +64,7 @@ strict_markers = true
 testpaths = ["tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "D", "I", "UP"]
+select = ["E", "F", "W", "D", "I", "UP", "B", "SIM", "RUF"]
 ignore = [
   "D203",  # one-blank-line-before-class
   "D213",  # multi-line-summary-second-line
