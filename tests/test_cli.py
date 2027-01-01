@@ -1,4 +1,4 @@
-"""Offline regression tests for command-line errors."""
+"""Offline tests for the command-line interface."""
 
 import os
 import subprocess
@@ -44,6 +44,25 @@ def _failure(args):
     assert "Traceback" not in result.stderr
     assert "secret" not in result.stderr
     return result.stderr
+
+
+def test_list_files():
+    """Print one plain path per line, in snapshot order."""
+    args = ["list-files", "--dataset=ds000117", "--tag=1.1.0"]
+    with patch.object(
+        _cli, "list_files", return_value=["sub-01/a [1].tsv", ".bidsignore"]
+    ):
+        result = CliRunner().invoke(_cli.app, args, catch_exceptions=False)
+    assert result.exit_code == 0
+    assert result.stdout == "sub-01/a [1].tsv\n.bidsignore\n"
+
+
+def test_list_files_failure():
+    """Keep metadata errors off stdout and hide sensitive details."""
+    error = _cli.UserError(_URL, cli_message="Could not list files.")
+    with patch.object(_cli, "list_files", side_effect=error):
+        err = _failure(["list-files", "--dataset=ds000117"])
+    assert "Error: Could not list files." in err
 
 
 def test_invalid_source(download_args):
