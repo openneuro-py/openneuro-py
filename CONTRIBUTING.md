@@ -24,8 +24,9 @@ tests. These include mocks and local HTTP servers.
 uv run pytest -m "not network"
 ```
 
-`pytest-socket` limits tests without the `network` marker to loopback
-connections (`localhost`, `127.0.0.0/8`, and `::1`). Mark tests that contact
+For tests without the `network` marker, `pytest-socket` and a DNS fixture
+limit `socket.connect()` and `getaddrinfo()` to loopback hosts
+(`localhost`, `127.0.0.0/8`, and `::1`). Mark tests that contact
 external services with `@pytest.mark.network`. If they need credentials,
 also add `@pytest.mark.restricted`.
 

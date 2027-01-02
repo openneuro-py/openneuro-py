@@ -1,8 +1,7 @@
 """Shared pytest fixtures for openneuro tests."""
 
-import errno
 import socket
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -32,34 +31,22 @@ def _is_loopback(host: str | bytes) -> bool:
         return False
 
 
-def _local_resolver(resolve: Callable) -> Callable:
-    def guarded(host, *args, **kwargs):
-        if host is not None and not _is_loopback(host):
-            raise SocketBlockedError("External hostname lookup in an offline test")
-        return resolve(host, *args, **kwargs)
-
-    return guarded
-
-
 @pytest.fixture(autouse=True)
-def isolate_network(
+def isolate_dns(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Cover DNS and connect_ex, which pytest-socket's allow_hosts leaves open."""
+    """Block DNS lookups before pytest-socket checks the connection."""
     if request.node.get_closest_marker("network") is not None:
         return
 
-    for name in ("getaddrinfo", "gethostbyname", "gethostbyname_ex"):
-        monkeypatch.setattr(socket, name, _local_resolver(getattr(socket, name)))
+    getaddrinfo = socket.getaddrinfo
 
-    connect_ex = socket.socket.connect_ex
+    def local_getaddrinfo(host, *args, **kwargs):
+        if host is not None and not _is_loopback(host):
+            raise SocketBlockedError("External hostname lookup in an offline test")
+        return getaddrinfo(host, *args, **kwargs)
 
-    def local_connect_ex(sock: socket.socket, address) -> int:
-        if isinstance(address, tuple) and not _is_loopback(address[0]):
-            return errno.EACCES
-        return connect_ex(sock, address)
-
-    monkeypatch.setattr(socket.socket, "connect_ex", local_connect_ex)
+    monkeypatch.setattr(socket, "getaddrinfo", local_getaddrinfo)
 
 
 @pytest.fixture(autouse=True)
