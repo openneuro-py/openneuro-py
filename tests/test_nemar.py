@@ -1,7 +1,9 @@
 """Tests for downloading from the NEMAR mirror."""
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TypedDict
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -159,7 +161,7 @@ def test_files_from_manifest_rejects_non_list():
 # -- get_metadata, with the network stubbed out --
 
 
-def _fake_get_json(responses: dict[str, object]):
+def _fake_get_json(responses: Mapping[str, object]):
     """Return a `_get_json` stub serving `responses`, keyed by URL suffix.
 
     A URL with no entry raises `_NotFound`, standing in for NEMAR's 404.
@@ -174,7 +176,13 @@ def _fake_get_json(responses: dict[str, object]):
     return _stub
 
 
-_KWARGS = dict(max_retries=0, retry_backoff=0.0, metadata_timeout=1.0)
+class _MetadataOptions(TypedDict):
+    max_retries: int
+    retry_backoff: float
+    metadata_timeout: float
+
+
+_KWARGS = _MetadataOptions(max_retries=0, retry_backoff=0.0, metadata_timeout=1.0)
 
 _MANIFEST = [
     {

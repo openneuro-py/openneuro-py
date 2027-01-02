@@ -34,6 +34,19 @@ wheels = [
 ]
 
 [[package]]
+name = "arbitre"
+version = "3.3.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/80/c3/d920bf43b909b4e19ed2b40e0fde6b14b17ec305d09072c6690374054aad/arbitre-3.3.0-py3-none-macosx_10_12_x86_64.whl", hash = "sha256:e7bba2ddb4818df566daafd4f146d2a6c4db5730b147809890609b592f03bdc6", size = 9657299, upload-time = "2026-12-31T15:17:40.461Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/30/d67f46208d607dc48c5a701fe813886655acccf20859b2b5e84d16ff6dc4/arbitre-3.3.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:376e5460389824df90437fa9a07ea0cbbdaff2107029133ef89f3a142d041e07", size = 8711971, upload-time = "2026-12-31T15:17:43.58Z" },
+    { url = "https://files.pythonhosted.org/packages/f2/d9/3fb40506e3a9eb508c39db99ab80962aa1675795d0f4bba9d921b23e2189/arbitre-3.3.0-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:dc788b6d094e5249a78079f58fb55520e484a72d294fcaa4b73ea5d49c8ed562", size = 8896228, upload-time = "2026-12-31T15:17:45.852Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/71/7b210d116426a5e1ca0b23bc1374fe146260be75ec06f649b4570adc3730/arbitre-3.3.0-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:9eac093ca7f90c20b3ec66681827f695a6ee2ef74dd50f2e271515c7d63f7d6b", size = 9803513, upload-time = "2026-12-31T15:17:48.147Z" },
+    { url = "https://files.pythonhosted.org/packages/b2/c3/8db7f60b08748b2457ee49530d7a143eab779c8eec31c15e03da81b6ba99/arbitre-3.3.0-py3-none-win_amd64.whl", hash = "sha256:64e78cb46fec8e176d2b69494f14bbcd096b5d63fb8302a933cd203d679aa0f3", size = 9238883, upload-time = "2026-12-31T15:17:50.122Z" },
+    { url = "https://files.pythonhosted.org/packages/69/e2/2398f5a7803485c1b9f0544a6e29e2e0f6f1ee0eb0c9011236762798bd95/arbitre-3.3.0-py3-none-win_arm64.whl", hash = "sha256:0b5d4348b7c5bd9468c447417beb362e76e5dd25f5c37d11819b2c1395bd16e0", size = 8702808, upload-time = "2026-12-31T15:17:52.302Z" },
+]
+
+[[package]]
 name = "bracex"
 version = "3.2.4"
 source = { registry = "https://pypi.org/simple" }
@@ -156,19 +169,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/72/34/14ca021ce8e5dfedc35312d08ba8bf51fdd999c576889fc2c24cb97f4f10/iniconfig-2.3.0.tar.gz", hash = "sha256:c76315c77db068650d49c5b56314774a7804df16fee4402c1f19d6d15d8c4730", size = 20503, upload-time = "2025-10-18T21:55:43.219Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/cb/b1/3846dd7f199d53cb17f49cba7e651e9ce294d8497c8c150530ed11865bb8/iniconfig-2.3.0-py3-none-any.whl", hash = "sha256:f631c04d2c48c52b84d0d0549c99ff3859c98df65b3101406327ecc7d53fbf12", size = 7484, upload-time = "2025-10-18T21:55:41.639Z" },
-]
-
-[[package]]
-name = "jactionlint"
-version = "2.7.2"
-source = { registry = "https://pypi.org/simple" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/bc/c7/1891d4e0c3f3709373461c304167e791668a08cbdecb4ebeb48a7fd0c2f9/jactionlint-2.7.2-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:c08eb6d8a852576295140e972cca245e18c6a501eae94cc74d632ac91ed41d73", size = 20211345, upload-time = "2026-12-13T21:33:54.196Z" },
-    { url = "https://files.pythonhosted.org/packages/e7/27/e6cc7607c419136cd5fec0d9b6684573f338bb7753738994ff9923c95ba8/jactionlint-2.7.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:0f0fdbc0179599ca8f5d5ee315ffa0a8c5dae169d176f4742f5186249c83b6f2", size = 18771298, upload-time = "2026-12-13T21:33:56.672Z" },
-    { url = "https://files.pythonhosted.org/packages/ad/e5/51629940f76b4b51f64697753ce24b640dc985995f4fd7419e344a0d15db/jactionlint-2.7.2-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:851fa0e0ef1b69bdedd2303f2d37a50d8d3ca22360b9aee484108b69cc8bf270", size = 18359315, upload-time = "2026-12-13T21:33:59.128Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/74/fa8b4dcdac01fc3161dbe0df2997eb30275ea1f9f6e0791729de3d9f03ed/jactionlint-2.7.2-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:cc37f8201be3f338f351fa4b7abe3312e9a6338348f2e3002447b06945f11470", size = 19878931, upload-time = "2026-12-13T21:34:01.594Z" },
-    { url = "https://files.pythonhosted.org/packages/e3/29/2fcb1498167ce56e6f219c3438b73bc1a84d07a4f2a5f43a042869630b11/jactionlint-2.7.2-py3-none-win_amd64.whl", hash = "sha256:0cbba0627223e6609b87c7b9cf53ab887251fbbe620bc3ce970e638075451cd1", size = 20384116, upload-time = "2026-12-13T21:34:03.788Z" },
-    { url = "https://files.pythonhosted.org/packages/69/6c/54af904470c941fcc27d28d81e079b7a37d49feb7914f5116c61a393cb12/jactionlint-2.7.2-py3-none-win_arm64.whl", hash = "sha256:4ab2dcf93f518e50c3066665c658639892e1455589c4961681beac3d55ab2389", size = 18584949, upload-time = "2026-12-13T21:34:06.064Z" },
 ]
 
 [[package]]
@@ -301,7 +301,7 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "jactionlint" },
+    { name = "arbitre" },
     { name = "lefthook" },
     { name = "pytest" },
     { name = "pytest-rerunfailures" },
@@ -325,7 +325,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "jactionlint", specifier = "==2.7.2" },
+    { name = "arbitre", specifier = "==3.3.0" },
     { name = "lefthook", specifier = ">=1.10.4" },
     { name = "pytest", specifier = ">=9.0.0" },
     { name = "pytest-rerunfailures" },

@@ -9,12 +9,13 @@ pre-commit:
       group:
         parallel: true
         jobs:
-          - name: jactionlint
+          - name: arbitre
             glob:
               - ".github/workflows/*.{yml,yaml}"
+              - ".github/workflows/actions.lock"
               - ".github/dependabot.{yml,yaml}"
-              - ".github/jactionlint.{yml,yaml}"
-            run: uv run --locked jactionlint --shellcheck="${JACTIONLINT_SHELLCHECK:-}"
+              - ".github/arbitre.{yml,yaml}"
+            run: uv run --locked arbitre --shellcheck="${ARBITRE_SHELLCHECK:-}"
 
           - name: ruff-lint
             glob: "*.py"
@@ -39,8 +40,11 @@ pre-commit:
 
     # Stage 3: Type checking
     - name: type-check
-      glob: "src/**/*.py"
-      run: uv run ty check {staged_files}
+      glob:
+        - "src/**/*.py"
+        - "tests/*.py"
+        - "tests/**/*.py"
+      run: uv run --locked ty check
 
 post-merge:
   commands:

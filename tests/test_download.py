@@ -9,8 +9,9 @@ import re
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,7 +22,7 @@ from rich.progress import Progress, TaskID
 from rich.text import Text
 
 import openneuro
-from openneuro import _download, _http, _metadata, _verification
+from openneuro import _console, _download, _http, _metadata, _verification
 from openneuro._download import (
     _download_file,
     _format_size,
@@ -708,8 +709,8 @@ def test_signed_url_diagnostics(
     tmp_path, monkeypatch, capsys, caplog, cli, failure, reason
 ):
     """Only requests, never diagnostics, may contain the signed URL."""
-    monkeypatch.setattr(openneuro._console, "_RUNNING_FROM_CLI", cli)
-    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_console, "_RUNNING_FROM_CLI", cli)
+    monkeypatch.setattr(_console.logger, "propagate", True)
     url = (
         "https://fakeuser:fakepass@storage.invalid/privatekey"
         "?X-Amz-Signature=fakesig&token=faketoken#fakefragment"
@@ -777,7 +778,7 @@ def test_signed_url_diagnostics(
 )
 def test_unsigned_url_diagnostics(tmp_path, monkeypatch, capsys, caplog, chunk, reason):
     """Keep useful categories, but an unsigned URL may redirect to a signed one."""
-    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_console.logger, "propagate", True)
     url = "https://openneuro.org/crn/data.bin"
     file = DatasetFile(filename="data.bin", urls=[url], size=1000, id="data")
     client = _make_dataset_client(bodies={})
@@ -856,10 +857,12 @@ def test_all_files_missing_urls(tmp_path: Path):
 )
 def test_validated_outfile(tmp_path: Path, bad: str):
     """Remote metadata must not be able to write outside the target directory."""
-    kwargs = dict(target_dir=tmp_path, dataset_id="ds000000")
+    validate = partial(
+        _download._validated_outfile, target_dir=tmp_path, dataset_id="ds000000"
+    )
     with pytest.raises(RuntimeError, match="open an issue"):
-        _download._validated_outfile(bad, **kwargs)
-    assert _download._validated_outfile("sub/dir/f", **kwargs) == tmp_path / "sub/dir/f"
+        validate(bad)
+    assert validate("sub/dir/f") == tmp_path / "sub/dir/f"
 
 
 def test_download_files_rejects_escaping_paths(tmp_path: Path):
@@ -1078,10 +1081,16 @@ def test_download_progress(tmp_path, capsys, cli, show_progress):
             assert not result.stdout
             output = result.stderr
         else:
-            kwargs = {} if show_progress else {"progress": False}
-            openneuro.download(
-                dataset="ds000246", target_dir=tmp_path, source="openneuro", **kwargs
+            run_download = partial(
+                openneuro.download,
+                dataset="ds000246",
+                target_dir=tmp_path,
+                source="openneuro",
             )
+            if show_progress:
+                run_download()
+            else:
+                run_download(progress=False)
             output = capsys.readouterr().err
 
     assert str(tmp_path.resolve()) in output.replace("\n", "")
@@ -1517,7 +1526,7 @@ def test_multiple_include_options_cli():
 
 
 @contextmanager
-def _progress_and_task() -> Iterator[tuple[Progress, TaskID]]:
+def _progress_and_task() -> Generator[tuple[Progress, TaskID], None, None]:
     """Yield a disabled ``rich`` progress and an "overall" task (no output)."""
     with Progress(disable=True) as progress:
         yield progress, progress.add_task("overall", total=None)
@@ -2623,13 +2632,14 @@ def test_download_from_nemar_verifies_checksums(tmp_path: Path):
     of NEMAR's algorithms are exercised: `sha256` for S3-backed data files and
     the git blob hash for small git-stored ones.
     """
-    kwargs = dict(
+    download_subset = partial(
+        download,
         dataset="ds004840",
         source="nemar",
         target_dir=tmp_path,
         include=["sub-01/ses-01/eeg/*preMusicTherapy*"],
     )
-    download(**kwargs)
+    download_subset()
 
     corrupted = {
         # sha256, served from S3
@@ -2641,7 +2651,7 @@ def test_download_from_nemar_verifies_checksums(tmp_path: Path):
     for path, content in original.items():
         path.write_bytes(bytes(len(content)))
 
-    download(**kwargs)
+    download_subset()
 
     for path, content in original.items():
         assert path.read_bytes() == content, path
@@ -2918,6 +2928,7 @@ def test_auto_ignores_the_size_of_excluded_files(tmp_path: Path):
 
     assert not mock_apply.called
     transfer.assert_awaited_once()
+    assert transfer.await_args is not None
     assert transfer.await_args.kwargs["files"] == [snapshot.files[1]]
 
 
