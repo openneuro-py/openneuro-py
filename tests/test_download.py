@@ -2724,80 +2724,48 @@ def test_download_uses_source_env_var(tmp_path, monkeypatch, capsys):
     assert "Downloaded 2 files (8 B)." in output
 
 
-# -- verify_hash="auto": consult NEMAR only when it can help --
+# -- Checksum sources --
 
 
-@pytest.mark.parametrize(
-    ("verify_hash", "source", "sizes", "expected"),
-    [
-        # These files have no snapshot checksum, so size determines the lookup.
-        ("auto", "openneuro", [_download._MULTIPART_THRESHOLD], True),
-        ("auto", "openneuro", [_download._MULTIPART_THRESHOLD - 1], False),
-        ("auto", "openneuro", [10, 20], False),
-        # Boundary: exactly at the threshold counts, and an unknown size does not.
-        ("auto", "openneuro", [None], False),
-        # "nemar" always asks, "True"/False never do.
-        ("nemar", "openneuro", [10], True),
-        (True, "openneuro", [_download._MULTIPART_THRESHOLD], False),
-        (False, "openneuro", [_download._MULTIPART_THRESHOLD], False),
-        # A NEMAR download already carries checksums, so never ask again.
-        ("auto", "nemar", [_download._MULTIPART_THRESHOLD], False),
-        ("nemar", "nemar", [_download._MULTIPART_THRESHOLD], False),
-    ],
-)
-def test_nemar_checksums_are_requested_only_when_useful(
-    tmp_path: Path, verify_hash, source, sizes, expected
-):
-    """`auto` must pay for the extra request exactly when it buys something."""
-    files = [
-        DatasetFile(
-            filename=f"sub-01/f{i}.bin",
-            urls=[f"https://example.com/{i}"],
-            size=size,
-            id=str(i),
-        )
-        for i, size in enumerate(sizes)
-    ]
-    snapshot = Snapshot(id="ds000246:1.0.1", files=files)
-
+@pytest.mark.parametrize("verify", ["auto", "nemar", True, False])
+def test_direct_nemar_download_uses_own_manifest(tmp_path, verify):
+    """Direct NEMAR downloads never request a second manifest."""
+    file = DatasetFile(id="a", filename="file", checksum=_MD5, checksum_algorithm="md5")
+    snapshot = Snapshot(id="ds000246:1.0.1", files=[file])
     with (
         patch.object(_metadata, "get_snapshot", return_value=snapshot),
-        patch.object(_download, "_get_local_tag", return_value=None),
-        patch.object(_download, "_download_files", return_value=[]),
-        patch.object(
-            _download, "_apply_nemar_checksums", side_effect=lambda f, **kw: f
-        ) as mock_apply,
+        patch.object(_download, "_download_files", return_value=[]) as transfer,
+        patch.object(_download._nemar, "get_checksums") as lookup,
     ):
         download(
             dataset="ds000246",
-            tag="1.0.1",
             target_dir=tmp_path,
-            verify_hash=verify_hash,
-            source=source,
+            verify_hash=verify,
+            source="nemar",
         )
 
-    assert mock_apply.called is expected
+    lookup.assert_not_called()
+    assert transfer.call_args.kwargs["verify_hash"] is bool(verify)
+    assert transfer.call_args.kwargs["files"] == [file]
 
 
 @pytest.mark.parametrize(
-    ("verify", "other_size", "lookup_expected", "readme_checksum"),
+    ("options", "readme_checksum"),
     [
-        ("auto", 5, False, None),
-        ("auto", _download._MULTIPART_THRESHOLD, True, None),
-        ("nemar", 5, True, None),
-        ("nemar", 5, True, ("bad", "md5")),
-        ("nemar", 5, True, ("z" * 64, "sha256")),
-        (True, 5, False, None),
-        (False, 5, False, None),
+        pytest.param({}, None, id="default"),
+        ({"verify_hash": "auto"}, None),
+        ({"verify_hash": True}, None),
+        ({"verify_hash": False}, None),
+        ({"verify_hash": "nemar"}, None),
+        ({"verify_hash": "nemar"}, ("bad", "md5")),
+        ({"verify_hash": "nemar"}, ("z" * 64, "sha256")),
     ],
 )
-def test_snapshot_checksum_priority(
-    tmp_path, verify, other_size, lookup_expected, readme_checksum, capsys
-):
-    """Only explicit NEMAR verification replaces covered snapshot checksums."""
-    size = _download._MULTIPART_THRESHOLD
-    native = _snapshot_file(f"MD5E-s{size}--{_MD5}", annexed=True, size=size)
-    other = DatasetFile(id="unknown", filename="other", size=other_size)
+def test_snapshot_checksum_priority(tmp_path, options, readme_checksum, capsys):
+    """Even a large selected file without a checksum needs explicit opt-in."""
+    native = _snapshot_file(f"MD5E-s5--{_MD5}", annexed=True)
+    other = _snapshot_file("unknown", annexed=True, size=2 * 1024**3)
+    other.filename = "other"
     uncovered = _snapshot_file(_BLOB, annexed=False)
     uncovered.filename = "README"
     snapshot = Snapshot(id="ds000246:1.0.1", files=[native, other, uncovered])
@@ -2815,13 +2783,14 @@ def test_snapshot_checksum_priority(
             dataset="ds000246",
             target_dir=tmp_path,
             source="openneuro",
-            verify_hash=verify,
+            **options,
         )
-    assert lookup.called is lookup_expected
+    verify = options.get("verify_hash", True)
+    assert lookup.call_count == (1 if verify == "nemar" else 0)
     assert transfer.call_args.kwargs["verify_hash"] is bool(verify)
     first, second, third = transfer.call_args.kwargs["files"]
     assert first.checksum == ("0" * 32 if verify == "nemar" else _MD5)
-    assert second.checksum == (_SHA256 if lookup_expected else None)
+    assert second.checksum == (_SHA256 if verify == "nemar" else None)
     assert third.checksum == _BLOB
     assert native.checksum == _MD5  # Don't mutate the original snapshot.
     if verify == "nemar":
@@ -2831,7 +2800,7 @@ def test_snapshot_checksum_priority(
 
 
 @pytest.mark.parametrize("filled", [True, False])
-def test_missing_checksum_after_auto_lookup(tmp_path, capsys, filled):
+def test_missing_checksum_after_explicit_nemar_lookup(tmp_path, capsys, filled):
     """A manifest checksum enables local verification and suppresses the warning."""
     file = _snapshot_file("unknown", annexed=True)
     snapshot = Snapshot(id="ds000246:1.0.1", files=[file])
@@ -2840,7 +2809,6 @@ def test_missing_checksum_after_auto_lookup(tmp_path, capsys, filled):
     target.write_bytes(b"wrong")
     client = _make_dataset_client(bodies={"file": b"hello"})
     with (
-        patch.object(_download, "_MULTIPART_THRESHOLD", 5),
         patch.object(_metadata, "get_snapshot", return_value=snapshot),
         patch.object(
             _download._nemar, "get_checksums", return_value=manifest
@@ -2848,7 +2816,12 @@ def test_missing_checksum_after_auto_lookup(tmp_path, capsys, filled):
         patch.object(_download.niquests, "AsyncSession") as session,
     ):
         session.return_value.__aenter__.return_value = client
-        download(dataset="ds000246", target_dir=tmp_path, source="openneuro")
+        download(
+            dataset="ds000246",
+            target_dir=tmp_path,
+            source="openneuro",
+            verify_hash="nemar",
+        )
     lookup.assert_called_once()
     client.head.assert_not_awaited()
     assert _requested_ranges(client) == ([None] if filled else [])
@@ -2863,16 +2836,17 @@ def test_checksum_selection_on_retry(tmp_path, body, prefer_nemar):
     native = _snapshot_file(_BLOB, annexed=False)
     digest = hashlib.sha256(b"other").hexdigest()
     manifest = {"file": (digest, "sha256")}
-    with patch.object(_download._nemar, "get_checksums", return_value=manifest):
-        files = _download._apply_nemar_checksums(
-            [native],
-            dataset_id="ds000246",
-            tag="1.0.1",
-            max_retries=0,
-            retry_backoff=0,
-            metadata_timeout=1,
-            prefer_nemar=prefer_nemar,
-        )
+    files = [native]
+    if prefer_nemar:
+        with patch.object(_download._nemar, "get_checksums", return_value=manifest):
+            files = _download._apply_nemar_checksums(
+                files,
+                dataset_id="ds000246",
+                tag="1.0.1",
+                max_retries=0,
+                retry_backoff=0,
+                metadata_timeout=1,
+            )
     client = _make_dataset_client(
         bodies={"file": body}, etag=hashlib.md5(body).hexdigest()
     )
@@ -2889,53 +2863,10 @@ def test_checksum_selection_on_retry(tmp_path, body, prefer_nemar):
         assert not (tmp_path / "file").exists()
 
 
-def test_auto_ignores_the_size_of_excluded_files(tmp_path: Path):
-    """A huge file the user excluded must not trigger a NEMAR request."""
-    snapshot = Snapshot(
-        id="ds000246:1.0.1",
-        files=[
-            DatasetFile(
-                filename="sub-01/huge.bin",
-                urls=["https://example.com/huge"],
-                size=_download._MULTIPART_THRESHOLD * 4,
-                id="huge",
-            ),
-            DatasetFile(
-                filename="sub-02/small.bin",
-                urls=["https://example.com/small"],
-                size=10,
-                id="small",
-            ),
-            DatasetFile(filename="code/script.py", id="script"),
-        ],
-    )
-    with (
-        patch.object(_metadata, "get_snapshot", return_value=snapshot),
-        patch.object(_download, "_get_local_tag", return_value=None),
-        patch.object(_download, "_download_files", return_value=[]) as transfer,
-        patch.object(
-            _download, "_apply_nemar_checksums", side_effect=lambda f, **kw: f
-        ) as mock_apply,
-    ):
-        download(
-            dataset="ds000246",
-            tag="1.0.1",
-            target_dir=tmp_path,
-            include="sub-*",
-            exclude="sub-01",
-            verify_hash="auto",
-        )
-
-    assert not mock_apply.called
-    transfer.assert_awaited_once()
-    assert transfer.await_args is not None
-    assert transfer.await_args.kwargs["files"] == [snapshot.files[1]]
-
-
 @pytest.mark.parametrize(
     ("argv", "expected"),
     [
-        ([], "auto"),
+        ([], True),
         (["--nemar-checksums"], "nemar"),
         (["--no-nemar-checksums"], True),
         (["--no-verify-hash"], False),

@@ -203,11 +203,13 @@ uvx openneuro-py download --dataset=ds004840 --source=nemar
 Only the most recently mirrored snapshot is available. `--tag` still refers
 to the OpenNeuro revision. Some metadata, including the dataset DOI, differs.
 
-When downloading from OpenNeuro, `openneuro-py` asks NEMAR for missing
-checksums if any selected file of at least 1 GiB lacks a usable checksum.
-To skip this lookup, use `--no-nemar-checksums` (in Python, `verify_hash=True`).
-To prefer NEMAR's checksums when available, use `--nemar-checksums`.
-Neither option changes where the files come from.
+OpenNeuro downloads use only the snapshot's checksums by default
+(`--no-nemar-checksums`, or `verify_hash=True` in Python). `verify_hash="auto"`
+is now an alias for `True` and no longer contacts NEMAR, even for large files.
+
+To prefer NEMAR's checksums for the same revision, use `--nemar-checksums`
+(`verify_hash="nemar"` in Python). Files still come from OpenNeuro, and
+`openneuro-py` uses OpenNeuro's checksums where NEMAR's are unavailable.
 
 ## Contributing
 
