@@ -50,7 +50,7 @@ uv run --locked ty check
 
 Use `uv run ruff format` to apply formatting changes.
 
-For workflow or Dependabot changes, Lefthook runs
+For workflow, Actions lockfile or Dependabot changes, Lefthook runs
 [Arbitre](https://arbitre.jdx.dev/) using the version installed by
 `uv sync --locked`. To run it without the hook:
 
@@ -60,6 +60,19 @@ uv run --locked arbitre --shellcheck=
 
 CI also checks embedded shell scripts with ShellCheck. If you have ShellCheck
 on your PATH, omit `--shellcheck=` to run the same checks locally.
+
+Use exact version tags for actions and keep external reusable workflows
+pinned to full commit SHAs. After changing action references, regenerate
+and verify the lockfile with GitHub's [actions-lock extension](https://github.com/github/gh-actions-lock):
+
+```shell
+gh extension install github/gh-actions-lock  # once
+gh actions-lock
+gh actions-lock --verify
+```
+
+Review the resolved commits and commit `.github/workflows/actions.lock`
+alongside the workflow changes.
 
 ## Build the package
 

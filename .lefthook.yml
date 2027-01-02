@@ -12,6 +12,7 @@ pre-commit:
           - name: arbitre
             glob:
               - ".github/workflows/*.{yml,yaml}"
+              - ".github/workflows/actions.lock"
               - ".github/dependabot.{yml,yaml}"
               - ".github/arbitre.{yml,yaml}"
             run: uv run --locked arbitre --shellcheck="${ARBITRE_SHELLCHECK:-}"

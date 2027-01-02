@@ -27,5 +27,7 @@ uv run --locked pytest -m "not network"
 ```
 
 For TOML changes, run `uv run --locked tombi lint` and
-`uv run --locked tombi format --check`. For workflows or Dependabot,
-run `uv run --locked arbitre --shellcheck=` (CI also runs ShellCheck).
+`uv run --locked tombi format --check`. For workflows, the Actions lockfile
+or Dependabot, run `uv run --locked arbitre --shellcheck=` (CI also runs
+ShellCheck). After changing action references, run `gh actions-lock` and
+`gh actions-lock --verify`, then review and commit `.github/workflows/actions.lock`.
