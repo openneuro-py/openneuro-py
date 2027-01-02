@@ -242,7 +242,7 @@ def test_unknown_tag():
         patch.object(
             _metadata, "_safe_query", return_value=({"data": data}, None)
         ) as query,
-        pytest.raises(UserError, match="does not exist.*Existing tags: 1.1.0"),
+        pytest.raises(UserError, match=r"does not exist.*Existing tags: 1\.1\.0"),
     ):
         _metadata.get_snapshot(dataset_id="ds000117", tag="missing", max_retries=0)
     query.assert_called_once()

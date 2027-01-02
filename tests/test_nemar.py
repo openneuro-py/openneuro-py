@@ -230,9 +230,11 @@ def test_get_metadata_rejects_a_different_tag():
         "/metadata.json": _METADATA,
         "/manifest.json": _MANIFEST,
     }
-    with patch.object(_nemar, "_get_json", _fake_get_json(responses)):
-        with pytest.raises(RuntimeError) as exc_info:
-            get_metadata(dataset_id="ds004840", tag="1.0.0", **_KWARGS)
+    with (
+        patch.object(_nemar, "_get_json", _fake_get_json(responses)),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        get_metadata(dataset_id="ds004840", tag="1.0.0", **_KWARGS)
 
     message = str(exc_info.value)
     # It must say what NEMAR *does* have, and how to get what was asked for.
@@ -242,9 +244,11 @@ def test_get_metadata_rejects_a_different_tag():
 
 def test_get_metadata_dataset_not_mirrored():
     """A dataset NEMAR does not carry names OpenNeuro as the way out."""
-    with patch.object(_nemar, "_get_json", _fake_get_json({})):
-        with pytest.raises(RuntimeError) as exc_info:
-            get_metadata(dataset_id="ds000001", tag=None, **_KWARGS)
+    with (
+        patch.object(_nemar, "_get_json", _fake_get_json({})),
+        pytest.raises(RuntimeError) as exc_info,
+    ):
+        get_metadata(dataset_id="ds000001", tag=None, **_KWARGS)
 
     message = str(exc_info.value)
     assert "ds000001 is not available from NEMAR" in message
@@ -254,9 +258,11 @@ def test_get_metadata_dataset_not_mirrored():
 def test_get_metadata_no_published_version():
     """A listed dataset with no published version is reported clearly."""
     responses = {"/on005691/": {"dataset_id": "on005691", "latest": None}}
-    with patch.object(_nemar, "_get_json", _fake_get_json(responses)):
-        with pytest.raises(RuntimeError, match="has not published"):
-            get_metadata(dataset_id="ds005691", tag=None, **_KWARGS)
+    with (
+        patch.object(_nemar, "_get_json", _fake_get_json(responses)),
+        pytest.raises(RuntimeError, match="has not published"),
+    ):
+        get_metadata(dataset_id="ds005691", tag=None, **_KWARGS)
 
 
 def test_get_metadata_unknown_provenance_without_tag(capsys):
@@ -279,9 +285,11 @@ def test_get_metadata_unknown_provenance_with_tag():
         "/metadata.json": {},
         "/manifest.json": _MANIFEST,
     }
-    with patch.object(_nemar, "_get_json", _fake_get_json(responses)):
-        with pytest.raises(RuntimeError, match="does not record"):
-            get_metadata(dataset_id="ds004840", tag="1.0.1", **_KWARGS)
+    with (
+        patch.object(_nemar, "_get_json", _fake_get_json(responses)),
+        pytest.raises(RuntimeError, match="does not record"),
+    ):
+        get_metadata(dataset_id="ds004840", tag="1.0.1", **_KWARGS)
 
 
 def test_get_metadata_empty_manifest():
@@ -291,9 +299,11 @@ def test_get_metadata_empty_manifest():
         "/metadata.json": _METADATA,
         "/manifest.json": [],
     }
-    with patch.object(_nemar, "_get_json", _fake_get_json(responses)):
-        with pytest.raises(RuntimeError, match="lists no files"):
-            get_metadata(dataset_id="ds004840", tag=None, **_KWARGS)
+    with (
+        patch.object(_nemar, "_get_json", _fake_get_json(responses)),
+        pytest.raises(RuntimeError, match="lists no files"),
+    ):
+        get_metadata(dataset_id="ds004840", tag=None, **_KWARGS)
 
 
 # -- _get_json --
@@ -323,44 +333,50 @@ def _mock_session(
 
 def test_get_json_raises_not_found_on_404():
     """HTTP 404 becomes `_NotFound` so callers can explain it in context."""
-    with patch.object(_nemar.niquests, "Session", return_value=_mock_session(404)):
-        with pytest.raises(_NotFound):
-            _nemar._get_json(
-                "https://data.nemar.org/on1/",
-                what="testing",
-                timeout=1.0,
-                max_retries=0,
-                retry_backoff=0.0,
-            )
+    with (
+        patch.object(_nemar.niquests, "Session", return_value=_mock_session(404)),
+        pytest.raises(_NotFound),
+    ):
+        _nemar._get_json(
+            "https://data.nemar.org/on1/",
+            what="testing",
+            timeout=1.0,
+            max_retries=0,
+            retry_backoff=0.0,
+        )
 
 
 def test_get_json_raises_on_other_errors():
     """A non-retryable error status is surfaced with its code."""
-    with patch.object(_nemar.niquests, "Session", return_value=_mock_session(403)):
-        with pytest.raises(RuntimeError, match="HTTP 403"):
-            _nemar._get_json(
-                "https://data.nemar.org/on1/",
-                what="testing",
-                timeout=1.0,
-                max_retries=0,
-                retry_backoff=0.0,
-            )
+    with (
+        patch.object(_nemar.niquests, "Session", return_value=_mock_session(403)),
+        pytest.raises(RuntimeError, match="HTTP 403"),
+    ):
+        _nemar._get_json(
+            "https://data.nemar.org/on1/",
+            what="testing",
+            timeout=1.0,
+            max_retries=0,
+            retry_backoff=0.0,
+        )
 
 
 def test_get_json_retries_then_gives_up():
     """Retryable statuses are retried, and exhaustion reports the real cause."""
     client = _mock_session(503)
-    with patch.object(_nemar.niquests, "Session", return_value=client):
-        with pytest.raises(
+    with (
+        patch.object(_nemar.niquests, "Session", return_value=client),
+        pytest.raises(
             RuntimeError, match=r"HTTP 503 when testing \(failed after 2 retries\)"
-        ):
-            _nemar._get_json(
-                "https://data.nemar.org/on1/",
-                what="testing",
-                timeout=1.0,
-                max_retries=2,
-                retry_backoff=0.0,
-            )
+        ),
+    ):
+        _nemar._get_json(
+            "https://data.nemar.org/on1/",
+            what="testing",
+            timeout=1.0,
+            max_retries=2,
+            retry_backoff=0.0,
+        )
     assert client.get.call_count == 3  # the initial attempt plus two retries
 
 
@@ -370,15 +386,15 @@ def test_get_json_rate_limited_honours_retry_after():
     with (
         patch.object(_nemar.niquests, "Session", return_value=client),
         patch.object(_http.time, "sleep") as sleep,
+        pytest.raises(RuntimeError, match=r"Rate limited \(HTTP 429\)"),
     ):
-        with pytest.raises(RuntimeError, match=r"Rate limited \(HTTP 429\)"):
-            _nemar._get_json(
-                "https://data.nemar.org/on1/",
-                what="testing",
-                timeout=1.0,
-                max_retries=1,
-                retry_backoff=0.5,
-            )
+        _nemar._get_json(
+            "https://data.nemar.org/on1/",
+            what="testing",
+            timeout=1.0,
+            max_retries=1,
+            retry_backoff=0.5,
+        )
     sleep.assert_called_once_with(4.0)
 
 
@@ -410,15 +426,17 @@ def test_get_checksums_honours_retry_after(capsys):
 def test_get_json_raises_on_non_json():
     """A non-JSON body is reported rather than propagating a decode error."""
     client = _mock_session(200, json_error=json.JSONDecodeError("", "", 0))
-    with patch.object(_nemar.niquests, "Session", return_value=client):
-        with pytest.raises(RuntimeError, match="non-JSON"):
-            _nemar._get_json(
-                "https://data.nemar.org/on1/",
-                what="testing",
-                timeout=1.0,
-                max_retries=0,
-                retry_backoff=0.0,
-            )
+    with (
+        patch.object(_nemar.niquests, "Session", return_value=client),
+        pytest.raises(RuntimeError, match="non-JSON"),
+    ):
+        _nemar._get_json(
+            "https://data.nemar.org/on1/",
+            what="testing",
+            timeout=1.0,
+            max_retries=0,
+            retry_backoff=0.0,
+        )
 
 
 # -- local revision detection across sources --

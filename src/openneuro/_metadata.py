@@ -151,8 +151,10 @@ def _safe_query(
         )
     try:
         response_json = response.json()
-    except json.JSONDecodeError:
-        raise UserError(f"GraphQL request failed (HTTP {response.status_code})")
+    except json.JSONDecodeError as exc:
+        raise UserError(
+            f"GraphQL request failed (HTTP {response.status_code})"
+        ) from exc
 
     return response_json, None
 

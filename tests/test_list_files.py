@@ -80,9 +80,11 @@ def test_list_files_defaults(monkeypatch):
 
 def test_list_files_metadata_error():
     """Propagate metadata failures instead of returning an empty listing."""
-    with patch.object(_metadata, "get_snapshot", side_effect=RuntimeError("missing")):
-        with pytest.raises(RuntimeError, match="missing"):
-            openneuro.list_files(dataset="ds000246", source="openneuro")
+    with (
+        patch.object(_metadata, "get_snapshot", side_effect=RuntimeError("missing")),
+        pytest.raises(RuntimeError, match="missing"),
+    ):
+        openneuro.list_files(dataset="ds000246", source="openneuro")
 
 
 @pytest.mark.parametrize(
@@ -97,9 +99,11 @@ def test_list_files_metadata_error():
 )
 def test_list_files_invalid_options(options, message):
     """Reject invalid settings before querying the source."""
-    with patch.object(_metadata, "get_snapshot") as lookup:
-        with pytest.raises(ValueError, match=message):
-            openneuro.list_files(dataset="ds000246", **options)
+    with (
+        patch.object(_metadata, "get_snapshot") as lookup,
+        pytest.raises(ValueError, match=message),
+    ):
+        openneuro.list_files(dataset="ds000246", **options)
     lookup.assert_not_called()
 
 
@@ -108,6 +112,8 @@ def test_list_files_invalid_path(filename):
     """Do not return paths that escape the dataset."""
     file = DatasetFile(id="1", filename=filename)
     snapshot = Snapshot(id="ds000246:1.0.1", files=[file])
-    with patch.object(_metadata, "get_snapshot", return_value=snapshot):
-        with pytest.raises(RuntimeError, match="unusable path"):
-            openneuro.list_files(dataset="ds000246", source="openneuro")
+    with (
+        patch.object(_metadata, "get_snapshot", return_value=snapshot),
+        pytest.raises(RuntimeError, match="unusable path"),
+    ):
+        openneuro.list_files(dataset="ds000246", source="openneuro")

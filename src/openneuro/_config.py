@@ -85,16 +85,18 @@ def init_config() -> None:
 
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     # Keep the old credentials until the new file is complete and closed.
-    temp = NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=CONFIG_PATH.parent, delete=False
-    )
+    temp_path = None
     try:
-        with temp:
-            Path(temp.name).chmod(stat.S_IRUSR | stat.S_IWUSR)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=CONFIG_PATH.parent, delete=False
+        ) as temp:
+            temp_path = Path(temp.name)
+            temp_path.chmod(stat.S_IRUSR | stat.S_IWUSR)
             json.dump(config, temp, indent=2)
-        os.replace(temp.name, CONFIG_PATH)
+        os.replace(temp_path, CONFIG_PATH)
     except BaseException:
-        Path(temp.name).unlink(missing_ok=True)
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
         raise
 
 

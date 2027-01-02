@@ -480,10 +480,10 @@ async def _attempt_download(
         if not resume.require_full_get:
             request_headers["Range"] = f"bytes={local_file_size}-"
     elif exists and info.size is not None and local_file_size > info.size:
-        # Local file is larger than remote – overwrite.
+        # Local file is larger than remote, so overwrite it.
         desc = f"Re-downloading {outfile.name}: file size mismatch."
     elif exists and info.size is None:
-        # Remote size unknown – re-download to be safe.
+        # Remote size unknown, so re-download to be safe.
         desc = f"Re-downloading {outfile.name}: remote file size unknown."
     else:
         # File doesn't exist locally, download entirely.
@@ -944,7 +944,7 @@ async def _download_files(
                     progress.refresh()  # paint the final state
 
     failures: list[tuple[str, _DownloadError]] = list(pre_failures)
-    for info, result in zip(file_infos, results):
+    for info, result in zip(file_infos, results, strict=True):
         if isinstance(result, _DownloadError):
             failures.append((info.remote_path, result))
         elif isinstance(result, asyncio.CancelledError):
@@ -1399,10 +1399,7 @@ def download(
     provider = "NEMAR" if source == "nemar" else "OpenNeuro"
     cprint(_unicode(f"Fetching metadata for {dataset} from {provider}", emoji="🌍"))
 
-    if target_dir is None:
-        target_dir = Path(dataset)
-    else:
-        target_dir = Path(target_dir)
+    target_dir = Path(dataset if target_dir is None else target_dir)
     target_dir = target_dir.expanduser().resolve()
 
     retry_backoff = 0.5  # seconds

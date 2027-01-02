@@ -160,15 +160,15 @@ wheels = [
 
 [[package]]
 name = "jactionlint"
-version = "2.6.0"
+version = "2.7.2"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/01/7d/5299d354518eed2cc12c7cebca9b17cd46e601f508fab94a33f4b3c57b78/jactionlint-2.6.0-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:55a0c67cdd228910aa5d520a6935205f09aade3a02acea2119b41f86605b7c1d", size = 20113297, upload-time = "2026-11-12T17:59:05.038Z" },
-    { url = "https://files.pythonhosted.org/packages/6e/64/4d4de1263fbf08939e878c664aa2e17b20c33a3922d3d2bd5b61623b0f54/jactionlint-2.6.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:53ff5a9b211d235b29fd747de70b6ce0316d40f302b1ffd8a151c57d4494ad54", size = 18684870, upload-time = "2026-11-12T17:59:07.544Z" },
-    { url = "https://files.pythonhosted.org/packages/74/52/b63faf525184d25107b99a617b02b5f0bdd478afa19907cb5119c188a5cd/jactionlint-2.6.0-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:831093514388f37afee588aaf1a33cb1fd21ddd597a3d545a79815a4e93281dd", size = 18291687, upload-time = "2026-11-12T17:59:10.13Z" },
-    { url = "https://files.pythonhosted.org/packages/91/d6/c9d3eb17364b50d574e9abd280ea399aeca95c0dcf26abd0bc0ed26c4c69/jactionlint-2.6.0-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:b8b16e1e1f13411a7611cec18705e3211c4376fd5cb8b073dae4332c07abcd06", size = 19782631, upload-time = "2026-11-12T17:59:15.712Z" },
-    { url = "https://files.pythonhosted.org/packages/8c/e2/67cb8e0bf1943ac5d0c67b761971ef06aba1182f0b8af06ac7912e83282f/jactionlint-2.6.0-py3-none-win_amd64.whl", hash = "sha256:a15f6f5a46d80f38f8b7b32d0c430faf0c2cbf00f9c7ea4924b12b304b8b6e18", size = 20283717, upload-time = "2026-11-12T17:59:18.625Z" },
-    { url = "https://files.pythonhosted.org/packages/8a/a9/e4d709cfd35491ea256948d44fee90a27d300aca75e46331cb51dafc206b/jactionlint-2.6.0-py3-none-win_arm64.whl", hash = "sha256:9682cedc90a29e45a19298c90ab2d0365e2aba3c7e98874dd5a0dace8a506163", size = 18494789, upload-time = "2026-11-12T17:59:20.828Z" },
+    { url = "https://files.pythonhosted.org/packages/bc/c7/1891d4e0c3f3709373461c304167e791668a08cbdecb4ebeb48a7fd0c2f9/jactionlint-2.7.2-py3-none-macosx_10_9_x86_64.whl", hash = "sha256:c08eb6d8a852576295140e972cca245e18c6a501eae94cc74d632ac91ed41d73", size = 20211345, upload-time = "2026-12-13T21:33:54.196Z" },
+    { url = "https://files.pythonhosted.org/packages/e7/27/e6cc7607c419136cd5fec0d9b6684573f338bb7753738994ff9923c95ba8/jactionlint-2.7.2-py3-none-macosx_11_0_arm64.whl", hash = "sha256:0f0fdbc0179599ca8f5d5ee315ffa0a8c5dae169d176f4742f5186249c83b6f2", size = 18771298, upload-time = "2026-12-13T21:33:56.672Z" },
+    { url = "https://files.pythonhosted.org/packages/ad/e5/51629940f76b4b51f64697753ce24b640dc985995f4fd7419e344a0d15db/jactionlint-2.7.2-py3-none-manylinux_2_17_aarch64.whl", hash = "sha256:851fa0e0ef1b69bdedd2303f2d37a50d8d3ca22360b9aee484108b69cc8bf270", size = 18359315, upload-time = "2026-12-13T21:33:59.128Z" },
+    { url = "https://files.pythonhosted.org/packages/ca/74/fa8b4dcdac01fc3161dbe0df2997eb30275ea1f9f6e0791729de3d9f03ed/jactionlint-2.7.2-py3-none-manylinux_2_17_x86_64.whl", hash = "sha256:cc37f8201be3f338f351fa4b7abe3312e9a6338348f2e3002447b06945f11470", size = 19878931, upload-time = "2026-12-13T21:34:01.594Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/29/2fcb1498167ce56e6f219c3438b73bc1a84d07a4f2a5f43a042869630b11/jactionlint-2.7.2-py3-none-win_amd64.whl", hash = "sha256:0cbba0627223e6609b87c7b9cf53ab887251fbbe620bc3ce970e638075451cd1", size = 20384116, upload-time = "2026-12-13T21:34:03.788Z" },
+    { url = "https://files.pythonhosted.org/packages/69/6c/54af904470c941fcc27d28d81e079b7a37d49feb7914f5116c61a393cb12/jactionlint-2.7.2-py3-none-win_arm64.whl", hash = "sha256:4ab2dcf93f518e50c3066665c658639892e1455589c4961681beac3d55ab2389", size = 18584949, upload-time = "2026-12-13T21:34:06.064Z" },
 ]
 
 [[package]]
@@ -325,7 +325,7 @@ requires-dist = [
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "jactionlint", specifier = "==2.6.0" },
+    { name = "jactionlint", specifier = "==2.7.2" },
     { name = "lefthook", specifier = ">=1.10.4" },
     { name = "pytest", specifier = ">=9.0.0" },
     { name = "pytest-rerunfailures" },
