@@ -1,30 +1,33 @@
 # Agent execution
 
-When using VS Code Agent Host on macOS with the restricted
-`vscode-workspace` sandbox, request elevated execution directly
-for Git commands and `uv run`. The sandbox blocks access to
-Git configuration, Xcode caches, and uv-managed resources.
+In the restricted VS Code Agent Host sandbox on macOS, request elevated
+execution directly for Git and `uv run --locked` (Git config, Xcode and uv caches).
+In linked worktrees, set `LEFTHOOK_NO_AUTO_INSTALL=1` to avoid rewriting
+shared hooks when running Lefthook or committing.
 
-# Python
+## Development
 
-## Project management
-
-- Dependencies are managed through `uv`.
-- Always run the Python interpreter and Python tools via `uv run …`.
-
-## Coding style
-
-- Run `ruff` for linting and formatting code. Use the `ruff` VS Code extension and language server if available.
-- Run `ty` for type checking. Use the `ty` VS Code extension and language server if available.
-- Always run `ruff` and `ty` and fix surfacing errors and warnings before returning code to the user.
+- Run Python and its tools via `uv run --locked`. Use `uv add` or `uv remove` for
+  dependency changes and commit the updated lockfile. Support Python 3.11+.
+- Add regression tests for bug fixes. Keep the Python API, CLI help and
+  documentation consistent when changing behavior.
+- Keep tests offline by default. Mark external calls `network` and tests
+  requiring credentials both `network` and `restricted`. Ignore saved logins;
+  only restricted tests may use `OPENNEURO_API_KEY`. Never log credentials.
 
 ## Validation
 
-After code changes, run the following checks, including the offline test suite:
+Run these checks after changes and fix any failures:
 
 ```sh
-uv run ruff check
-uv run ruff format --check
-uv run ty check
-uv run pytest -m "not network"
+uv run --locked ruff check
+uv run --locked ruff format --check
+uv run --locked ty check
+uv run --locked pytest -m "not network"
 ```
+
+For TOML changes, run `uv run --locked tombi lint` and
+`uv run --locked tombi format --check`. For workflows, the Actions lockfile
+or Dependabot, run `uv run --locked arbitre --shellcheck=` (CI also runs
+ShellCheck). After changing action references, run `gh actions-lock` and
+`gh actions-lock --verify`, then review and commit `.github/workflows/actions.lock`.

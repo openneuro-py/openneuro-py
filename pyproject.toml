@@ -32,9 +32,11 @@ openneuro-py = "openneuro._cli:app"
 
 [dependency-groups]
 dev = [
+  "arbitre==3.3.0",
   "lefthook>=1.10.4",
   "pytest>=9.0.0",
   "pytest-rerunfailures",
+  "pytest-socket>=0.8.1",
   "ruff>=0.14.13",
   "tombi>=0.7.19",
   "ty>=0.0.12",
@@ -58,13 +60,17 @@ markers = [
   "network: contacts external services such as OpenNeuro or NEMAR",
   "restricted: uses OPENNEURO_API_KEY to access a restricted dataset",
 ]
+required_plugins = ["pytest-socket"]
+strict_config = true
+strict_markers = true
+testpaths = ["tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "D", "I", "UP"]
+select = ["E", "F", "W", "D", "I", "UP", "B", "SIM", "RUF"]
 ignore = [
   "D203",  # one-blank-line-before-class
   "D213",  # multi-line-summary-second-line
 ]
 
 [tool.ty.src]
-include = ["src"]
+include = ["src", "tests"]

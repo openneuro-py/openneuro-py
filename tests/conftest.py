@@ -1,12 +1,52 @@
 """Shared pytest fixtures for openneuro tests."""
 
+import socket
 from collections.abc import Iterator
+from ipaddress import ip_address
 from pathlib import Path
 
 import pytest
+from pytest_socket import SocketBlockedError
 
 import openneuro._config
 import openneuro._console
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Limit tests without the network marker to loopback connections."""
+    loopback = pytest.mark.allow_hosts(["localhost", "127.0.0.0/8", "::1"])
+    for item in items:
+        if item.get_closest_marker("network") is None:
+            item.add_marker(loopback)
+
+
+def _is_loopback(host: str | bytes) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode("ascii", errors="replace")
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@pytest.fixture(autouse=True)
+def isolate_dns(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Block DNS lookups before pytest-socket checks the connection."""
+    if request.node.get_closest_marker("network") is not None:
+        return
+
+    getaddrinfo = socket.getaddrinfo
+
+    def local_getaddrinfo(host, *args, **kwargs):
+        if host is not None and not _is_loopback(host):
+            raise SocketBlockedError("External hostname lookup in an offline test")
+        return getaddrinfo(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", local_getaddrinfo)
 
 
 @pytest.fixture(autouse=True)

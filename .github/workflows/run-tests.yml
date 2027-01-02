@@ -16,6 +16,7 @@ concurrency:
 
 jobs:
   minimum-dependencies:
+    timeout-minutes: 15
     name: Minimum dependencies (3.11, ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
@@ -37,6 +38,7 @@ jobs:
         run: uv run --no-sync pytest -m "not network"
 
   test:
+    timeout-minutes: 45
     name: test (${{ matrix.python-version || 'default' }}, ${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -83,7 +85,7 @@ jobs:
         if: github.event_name != 'pull_request' || matrix.network-on-pr
         run: uv run --no-sync pytest -m "network and not restricted"
       - name: Test restricted download with environment authentication
-        if: github.event_name != 'pull_request' || matrix.network-on-pr
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
         env:
           OPENNEURO_API_KEY: ${{ secrets.OPENNEURO_TEST_TOKEN }}
         run: uv run --no-sync pytest -m restricted

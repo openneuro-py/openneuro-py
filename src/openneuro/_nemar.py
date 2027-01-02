@@ -120,12 +120,12 @@ def _get_json(
         raise UserError(f"Error when {what}: HTTP {response.status_code}.")
     try:
         return response.json()
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as exc:
         raise UserError(
             f"The NEMAR API returned a non-JSON response when {what}. "
             "Please open an issue at "
             "https://github.com/openneuro-py/openneuro-py/issues"
-        )
+        ) from exc
 
 
 def _openneuro_tag_from_metadata(metadata: Any) -> str | None:
@@ -231,7 +231,7 @@ def get_metadata(
         raise _unavailable(
             f"Dataset {dataset_id} is not available from NEMAR.\n\n"
             "NEMAR mirrors EEG, MEG, and iEEG datasets published on OpenNeuro."
-        )
+        ) from None
 
     version = (
         (versions_doc or {}).get("latest") if isinstance(versions_doc, dict) else None
@@ -290,7 +290,7 @@ def get_metadata(
     except _NotFound:
         raise _unavailable(
             f"NEMAR has no file manifest for {dataset_id} version {version}."
-        )
+        ) from None
 
     files = _files_from_manifest(manifest, nemar_id=nemar_id, version=version)
     if not files:

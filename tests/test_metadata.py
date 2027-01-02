@@ -4,6 +4,7 @@ import hashlib
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from typing import TypedDict
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -16,6 +17,18 @@ _MD5 = hashlib.md5(b"hello").hexdigest()
 _SHA256 = hashlib.sha256(b"hello").hexdigest()
 _BLOB = hashlib.sha1(b"blob 5\0hello").hexdigest()
 _EMPTY_BLOB = hashlib.sha1(b"blob 0\0").hexdigest()
+
+
+class _FileFlags(TypedDict, total=False):
+    annexed: bool
+    directory: bool | None
+
+
+class _RequestOptions(TypedDict):
+    what: str
+    timeout: float
+    max_retries: int
+    retry_backoff: float
 
 
 @pytest.mark.parametrize(
@@ -46,7 +59,7 @@ _EMPTY_BLOB = hashlib.sha1(b"blob 0\0").hexdigest()
         ("ds000246:" + _BLOB, {"annexed": False}, 5, None),
     ],
 )
-def test_snapshot_checksum_shapes(key, flags, size, expected):
+def test_snapshot_checksum_shapes(key, flags: _FileFlags, size, expected):
     """Only unambiguous file IDs yield native checksums."""
     flags = {"directory": False, **flags}
     file = DatasetFile(filename="file", id=key, size=size, **flags)
@@ -154,7 +167,9 @@ def test_truncated_metadata_responses(source, capsys):
         thread = threading.Thread(target=server.serve_forever, args=(0.01,))
         thread.start()
         url = f"http://127.0.0.1:{server.server_port}/"
-        kwargs = dict(what="testing", timeout=2, max_retries=2, retry_backoff=0.5)
+        kwargs = _RequestOptions(
+            what="testing", timeout=2, max_retries=2, retry_backoff=0.5
+        )
         try:
             with patch.object(_http.time, "sleep") as sleep:
                 if source == "nemar":
@@ -242,7 +257,7 @@ def test_unknown_tag():
         patch.object(
             _metadata, "_safe_query", return_value=({"data": data}, None)
         ) as query,
-        pytest.raises(UserError, match="does not exist.*Existing tags: 1.1.0"),
+        pytest.raises(UserError, match=r"does not exist.*Existing tags: 1\.1\.0"),
     ):
         _metadata.get_snapshot(dataset_id="ds000117", tag="missing", max_retries=0)
     query.assert_called_once()

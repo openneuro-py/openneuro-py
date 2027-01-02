@@ -5,11 +5,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -20,7 +22,7 @@ from rich.progress import Progress, TaskID
 from rich.text import Text
 
 import openneuro
-from openneuro import _download, _http, _metadata, _verification
+from openneuro import _console, _download, _http, _metadata, _verification
 from openneuro._download import (
     _download_file,
     _format_size,
@@ -75,7 +77,7 @@ def test_download_invalid_tag(
     tmp_path: Path, dataset_id=dataset_id_on, invalid_tag=invalid_tag
 ):
     """Test handling of a non-existent tag."""
-    with pytest.raises(RuntimeError, match="snapshot.*does not exist"):
+    with pytest.raises(RuntimeError, match=r"snapshot.*does not exist"):
         download(dataset=dataset_id, tag=invalid_tag, target_dir=tmp_path)
 
 
@@ -100,7 +102,9 @@ def test_resume_download(tmp_path: Path):
 
     # Try to "resume" from a different dataset
     new_dataset = "ds000117"
-    with pytest.raises(RuntimeError, match="existing dataset.*appears to be different"):
+    with pytest.raises(
+        RuntimeError, match=r"existing dataset.*appears to be different"
+    ):
         download(dataset=new_dataset, target_dir=tmp_path, include=include)
 
     # Remove "DatasetDOI" from JSON
@@ -705,8 +709,8 @@ def test_signed_url_diagnostics(
     tmp_path, monkeypatch, capsys, caplog, cli, failure, reason
 ):
     """Only requests, never diagnostics, may contain the signed URL."""
-    monkeypatch.setattr(openneuro._console, "_RUNNING_FROM_CLI", cli)
-    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_console, "_RUNNING_FROM_CLI", cli)
+    monkeypatch.setattr(_console.logger, "propagate", True)
     url = (
         "https://fakeuser:fakepass@storage.invalid/privatekey"
         "?X-Amz-Signature=fakesig&token=faketoken#fakefragment"
@@ -774,7 +778,7 @@ def test_signed_url_diagnostics(
 )
 def test_unsigned_url_diagnostics(tmp_path, monkeypatch, capsys, caplog, chunk, reason):
     """Keep useful categories, but an unsigned URL may redirect to a signed one."""
-    monkeypatch.setattr(openneuro._console.logger, "propagate", True)
+    monkeypatch.setattr(_console.logger, "propagate", True)
     url = "https://openneuro.org/crn/data.bin"
     file = DatasetFile(filename="data.bin", urls=[url], size=1000, id="data")
     client = _make_dataset_client(bodies={})
@@ -853,10 +857,12 @@ def test_all_files_missing_urls(tmp_path: Path):
 )
 def test_validated_outfile(tmp_path: Path, bad: str):
     """Remote metadata must not be able to write outside the target directory."""
-    kwargs = dict(target_dir=tmp_path, dataset_id="ds000000")
+    validate = partial(
+        _download._validated_outfile, target_dir=tmp_path, dataset_id="ds000000"
+    )
     with pytest.raises(RuntimeError, match="open an issue"):
-        _download._validated_outfile(bad, **kwargs)
-    assert _download._validated_outfile("sub/dir/f", **kwargs) == tmp_path / "sub/dir/f"
+        validate(bad)
+    assert validate("sub/dir/f") == tmp_path / "sub/dir/f"
 
 
 def test_download_files_rejects_escaping_paths(tmp_path: Path):
@@ -1075,10 +1081,16 @@ def test_download_progress(tmp_path, capsys, cli, show_progress):
             assert not result.stdout
             output = result.stderr
         else:
-            kwargs = {} if show_progress else {"progress": False}
-            openneuro.download(
-                dataset="ds000246", target_dir=tmp_path, source="openneuro", **kwargs
+            run_download = partial(
+                openneuro.download,
+                dataset="ds000246",
+                target_dir=tmp_path,
+                source="openneuro",
             )
+            if show_progress:
+                run_download()
+            else:
+                run_download(progress=False)
             output = capsys.readouterr().err
 
     assert str(tmp_path.resolve()) in output.replace("\n", "")
@@ -1225,14 +1237,14 @@ def test_partial_download_failure(tmp_path: Path, capsys, progress: bool) -> Non
         patch.object(_metadata, "get_snapshot", return_value=metadata),
         patch.object(_download, "_get_local_tag", return_value=None),
         patch.object(_download, "_download_file", side_effect=patched_download_file),
+        pytest.raises(RuntimeError, match="Failed to download 1 file"),
     ):
-        with pytest.raises(RuntimeError, match="Failed to download 1 file"):
-            download(
-                dataset="ds000117",
-                source="openneuro",
-                target_dir=tmp_path,
-                progress=progress,
-            )
+        download(
+            dataset="ds000117",
+            source="openneuro",
+            target_dir=tmp_path,
+            progress=progress,
+        )
 
     assert fail_filename in attempted
     assert len(attempted) > 1
@@ -1415,9 +1427,11 @@ def test_parse_retry_after(value: str | None, expected: float | None):
 
 def test_negative_max_retries(tmp_path: Path):
     """Reject negative retry counts before making any metadata requests."""
-    with patch.object(_metadata, "get_snapshot") as metadata:
-        with pytest.raises(ValueError, match="max_retries must be at least 0"):
-            download(dataset="ds000117", target_dir=tmp_path, max_retries=-1)
+    with (
+        patch.object(_metadata, "get_snapshot") as metadata,
+        pytest.raises(ValueError, match="max_retries must be at least 0"),
+    ):
+        download(dataset="ds000117", target_dir=tmp_path, max_retries=-1)
     metadata.assert_not_called()
 
 
@@ -1458,11 +1472,11 @@ def test_max_concurrent_downloads_cli_validation():
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf"), float("-inf")])
 def test_invalid_metadata_timeout(timeout, tmp_path):
     """Reject invalid timeouts before requesting metadata."""
-    with patch.object(_metadata, "get_snapshot") as metadata:
-        with pytest.raises(
-            ValueError, match="metadata_timeout must be positive and finite"
-        ):
-            download(dataset="ds000117", target_dir=tmp_path, metadata_timeout=timeout)
+    with (
+        patch.object(_metadata, "get_snapshot") as metadata,
+        pytest.raises(ValueError, match="metadata_timeout must be positive and finite"),
+    ):
+        download(dataset="ds000117", target_dir=tmp_path, metadata_timeout=timeout)
     metadata.assert_not_called()
 
 
@@ -1512,7 +1526,7 @@ def test_multiple_include_options_cli():
 
 
 @contextmanager
-def _progress_and_task() -> Iterator[tuple[Progress, TaskID]]:
+def _progress_and_task() -> Generator[tuple[Progress, TaskID], None, None]:
     """Yield a disabled ``rich`` progress and an "overall" task (no output)."""
     with Progress(disable=True) as progress:
         yield progress, progress.add_task("overall", total=None)
@@ -2495,24 +2509,28 @@ def test_connections_bounded_by_pool_not_file_count(tmp_path: Path):
 def test_size_mismatch_uses_remote_path(tmp_path: Path):
     """Error message must contain remote_path, not the local outfile path."""
     remote_path = "sub-01/meg/file.fif"
-    with pytest.raises(_download._RetryableError, match=remote_path) as exc_info:
-        with _progress_and_task() as (progress, overall_task):
-            asyncio.run(
-                _retrieve_and_write_to_disk(
-                    response=_mock_response(b"hello"),
-                    resume=_download._ResumeState(),
-                    outfile=tmp_path / "test.txt",
-                    remote_path=remote_path,
-                    mode="wb",
-                    desc="test",
-                    local_file_size=0,
-                    remote_file_size=999_999,  # intentional mismatch
-                    expected_checksum=None,
-                    verify_size=True,
-                    progress=progress,
-                    overall_task=overall_task,
-                )
+    with (
+        pytest.raises(
+            _download._RetryableError, match=re.escape(remote_path)
+        ) as exc_info,
+        _progress_and_task() as (progress, overall_task),
+    ):
+        asyncio.run(
+            _retrieve_and_write_to_disk(
+                response=_mock_response(b"hello"),
+                resume=_download._ResumeState(),
+                outfile=tmp_path / "test.txt",
+                remote_path=remote_path,
+                mode="wb",
+                desc="test",
+                local_file_size=0,
+                remote_file_size=999_999,  # intentional mismatch
+                expected_checksum=None,
+                verify_size=True,
+                progress=progress,
+                overall_task=overall_task,
             )
+        )
     assert str(tmp_path) not in str(exc_info.value)
 
 
@@ -2614,13 +2632,14 @@ def test_download_from_nemar_verifies_checksums(tmp_path: Path):
     of NEMAR's algorithms are exercised: `sha256` for S3-backed data files and
     the git blob hash for small git-stored ones.
     """
-    kwargs = dict(
+    download_subset = partial(
+        download,
         dataset="ds004840",
         source="nemar",
         target_dir=tmp_path,
         include=["sub-01/ses-01/eeg/*preMusicTherapy*"],
     )
-    download(**kwargs)
+    download_subset()
 
     corrupted = {
         # sha256, served from S3
@@ -2632,7 +2651,7 @@ def test_download_from_nemar_verifies_checksums(tmp_path: Path):
     for path, content in original.items():
         path.write_bytes(bytes(len(content)))
 
-    download(**kwargs)
+    download_subset()
 
     for path, content in original.items():
         assert path.read_bytes() == content, path

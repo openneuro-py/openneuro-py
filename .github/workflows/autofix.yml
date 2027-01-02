@@ -12,6 +12,7 @@ concurrency:
 
 jobs:
   autofix:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
@@ -20,6 +21,8 @@ jobs:
       - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Run formatters and linters with auto-fix
+        env:
+          ARBITRE_SHELLCHECK: shellcheck
         run: uv run --locked lefthook run pre-commit --all-files
 
-      - uses: autofix-ci/action@c5b2d67aa2274e7b5a18224e8171550871fc7e4a
+      - uses: autofix-ci/action@v1.3.4
