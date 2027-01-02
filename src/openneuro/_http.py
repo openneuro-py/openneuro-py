@@ -118,10 +118,7 @@ def retry_reason_for_status(
 ) -> RetryReason:
     """Describe a retryable HTTP status, honouring any `Retry-After`."""
     retry_after = parse_retry_after(headers.get("Retry-After"))
-    if status_code == 429:
-        reason = "Rate limited (HTTP 429)"
-    else:
-        reason = f"HTTP {status_code}"
+    reason = "Rate limited (HTTP 429)" if status_code == 429 else f"HTTP {status_code}"
     return RetryReason(
         reason=reason,
         retry_after=retry_after,
@@ -165,15 +162,17 @@ def request_metadata(
     """Inspect streamed metadata headers before reading a possibly broken body."""
     try:
         # Race IPv6/IPv4 connections so a broken stack cannot stall a lookup.
-        with niquests.Session(happy_eyeballs=True) as client:
-            with contextlib.closing(send(client)) as response:
-                if response.status_code in allowed_retry_codes:
-                    return None, retry_reason_for_status(
-                        response.status_code, response.headers
-                    )
-                # Buffer before closing, while read failures are still retryable.
-                _ = response.content
-                return response, None
+        with (
+            niquests.Session(happy_eyeballs=True) as client,
+            contextlib.closing(send(client)) as response,
+        ):
+            if response.status_code in allowed_retry_codes:
+                return None, retry_reason_for_status(
+                    response.status_code, response.headers
+                )
+            # Buffer before closing, while read failures are still retryable.
+            _ = response.content
+            return response, None
     except allowed_retry_exceptions as exc:
         return None, retry_reason_for_exception(exc)
 
