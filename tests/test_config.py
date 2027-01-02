@@ -15,6 +15,7 @@ import openneuro._config
 from openneuro._config import (
     SOURCE_ENV_VAR,
     Config,
+    Source,
     get_source,
     get_token,
     load_config,
@@ -133,23 +134,24 @@ def test_failed_login_preserves_config(failure: str):
 )
 def test_get_source(
     monkeypatch: pytest.MonkeyPatch,
-    explicit: str | None,
+    explicit: Source | None,
     env: str | None,
-    expected: str,
+    expected: Source,
 ):
     """Resolve the download source from the argument, then the environment."""
     if env is None:
         monkeypatch.delenv(SOURCE_ENV_VAR, raising=False)
     else:
         monkeypatch.setenv(SOURCE_ENV_VAR, env)
-    assert get_source(explicit) == expected  # type: ignore[arg-type]
+    assert get_source(explicit) == expected
 
 
 def test_get_source_rejects_unknown_argument(monkeypatch: pytest.MonkeyPatch):
     """An unknown explicit source names the valid choices."""
     monkeypatch.delenv(SOURCE_ENV_VAR, raising=False)
     with pytest.raises(ValueError, match="The requested source must be one of"):
-        get_source("s3")  # type: ignore[arg-type]
+        # Exercise runtime validation of a source outside the Source literal.
+        get_source("s3")  # ty: ignore[invalid-argument-type]
 
 
 def test_get_source_rejects_unknown_env_var(monkeypatch: pytest.MonkeyPatch):
