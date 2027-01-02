@@ -51,11 +51,11 @@ uv run --locked ty check
 Use `uv run ruff format` to apply formatting changes.
 
 For workflow or Dependabot changes, Lefthook runs
-[jactionlint](https://jactionlint.jdx.dev/) using the version installed by
+[Arbitre](https://arbitre.jdx.dev/) using the version installed by
 `uv sync --locked`. To run it without the hook:
 
 ```shell
-uv run --locked jactionlint --shellcheck=
+uv run --locked arbitre --shellcheck=
 ```
 
 CI also checks embedded shell scripts with ShellCheck. If you have ShellCheck

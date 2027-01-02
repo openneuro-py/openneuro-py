@@ -22,7 +22,7 @@ jobs:
 
       - name: Run formatters and linters with auto-fix
         env:
-          JACTIONLINT_SHELLCHECK: shellcheck
+          ARBITRE_SHELLCHECK: shellcheck
         run: uv run --locked lefthook run pre-commit --all-files
 
       - uses: autofix-ci/action@c5b2d67aa2274e7b5a18224e8171550871fc7e4a # v1.3.4

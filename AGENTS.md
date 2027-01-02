@@ -28,4 +28,4 @@ uv run --locked pytest -m "not network"
 
 For TOML changes, run `uv run --locked tombi lint` and
 `uv run --locked tombi format --check`. For workflows or Dependabot,
-run `uv run --locked jactionlint --shellcheck=` (CI also runs ShellCheck).
+run `uv run --locked arbitre --shellcheck=` (CI also runs ShellCheck).
