@@ -26,6 +26,8 @@ jobs:
           uv build
           uv run --isolated --no-project --with dist/*.whl -- python -c "import openneuro"
           uv run --isolated --no-project --with dist/*.whl -- openneuro-py --help
+      - name: Check wheel contents
+        run: uv run --locked check-wheel-contents --src-dir src dist/*.whl
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: distributions

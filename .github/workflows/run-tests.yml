@@ -47,6 +47,7 @@ jobs:
           - os: ubuntu-latest
             python-version: '3.11'
           - os: ubuntu-latest
+            check-wheel: true
             network-on-pr: true
           - os: windows-latest
           - os: macos-latest
@@ -70,6 +71,9 @@ jobs:
           uv build
           uv run --isolated --no-project --with dist/*.whl -- python -c "import openneuro"
           uv run --isolated --no-project --with dist/*.whl -- openneuro-py --help
+      - name: Check wheel contents
+        if: matrix.check-wheel
+        run: uv run --no-sync check-wheel-contents --src-dir src dist/*.whl
       - name: Test CLI and module entry points
         run: |
           uv run --no-sync openneuro-py --version

@@ -33,6 +33,7 @@ openneuro-py = "openneuro._cli:app"
 [dependency-groups]
 dev = [
   "arbitre==3.3.0",
+  "check-wheel-contents>=0.6.3",
   "lefthook>=1.10.4",
   "pytest>=9.0.0",
   "pytest-rerunfailures",
