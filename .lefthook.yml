@@ -9,12 +9,13 @@ pre-commit:
       group:
         parallel: true
         jobs:
-          - name: jactionlint
+          - name: arbitre
             glob:
               - ".github/workflows/*.{yml,yaml}"
+              - ".github/workflows/actions.lock"
               - ".github/dependabot.{yml,yaml}"
-              - ".github/jactionlint.{yml,yaml}"
-            run: uv run --locked jactionlint --shellcheck="${JACTIONLINT_SHELLCHECK:-}"
+              - ".github/arbitre.{yml,yaml}"
+            run: uv run --locked arbitre --shellcheck="${ARBITRE_SHELLCHECK:-}"
 
           - name: ruff-lint
             glob: "*.py"

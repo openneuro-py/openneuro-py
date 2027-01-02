@@ -22,7 +22,7 @@ jobs:
       - name: Fetch Dependabot metadata
         if: github.event.pull_request.user.login == 'dependabot[bot]'
         id: metadata
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        uses: dependabot/fetch-metadata@v3.1.0
 
       - name: Enable auto-merge for bot PRs
         # For grouped updates, update-type is the highest semver change.
